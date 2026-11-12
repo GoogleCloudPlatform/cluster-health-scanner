@@ -323,6 +323,9 @@ class HtmlReportGenerator:
                         "status_str": _outcome_text(t.outcome),
                         "status_detail": t.status_detail,
                         "is_met": t.outcome == report_data.TestOutcome.MET,
+                        "no_threshold": (
+                            t.outcome == report_data.TestOutcome.NO_THRESHOLD
+                        ),
                     }
                     for t in health.tests
                 ],

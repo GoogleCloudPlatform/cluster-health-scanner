@@ -23,6 +23,7 @@ from typing import Any, ClassVar, Iterable
 from chs.testkit import config as chs_config
 from chs.testkit.context import (
     build_cluster_context,
+    build_multislice_contexts,
     build_node_context,
     build_slice_contexts,
 )
@@ -227,6 +228,30 @@ class SlicePlugin(BaseTestPlugin):
             experiment_name,
             extra_context=self.extra_context,
             extra_sbatch_headers=self.extra_sbatch_headers,
+            benchmark_config=self.benchmark_config,
+            benchmarks_dir=self.benchmarks_dir,
+        )
+
+
+class MultiSlicePlugin(BaseTestPlugin):
+    """A test that runs across two or more TPU slices of one topology.
+
+    It only runs on the node pools passed with --nodepools, when they all
+    share one topology and two or more of them are idle; it skips the busy
+    ones. Each node of a single-host pool is a slice and any other pool is
+    one slice. One experiment spans all the slices.
+    """
+
+    requires_whole_slice: ClassVar[bool] = True
+    requires_multiple_nodepools: ClassVar[bool] = True
+
+    def build_contexts(self, variables, experiment_name, request):
+        # Every pod waits on its peers in the other slices.
+        variables = {**variables, "fail_job_on_pod_failure": "true"}
+        return build_multislice_contexts(
+            variables,
+            experiment_name,
+            extra_context=self.extra_context,
             benchmark_config=self.benchmark_config,
             benchmarks_dir=self.benchmarks_dir,
         )

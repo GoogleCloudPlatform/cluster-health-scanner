@@ -69,6 +69,7 @@ from chs.storage.base import StorageProvider
 from chs.telemetry import reporting as telemetry_reporting
 from chs.tier_manager import TestStatus, TierManager
 from chs.utils import theme
+from chs.utils.formatting import format_names
 from chs.utils.k8s_client import KubeError
 from chs.version import get_version
 
@@ -765,6 +766,106 @@ def _drop_multi_host_tests(tests: list[Any] | None) -> list[Any] | None:
     return [t for t in tests if not testkit.requires_whole_slice(t)]
 
 
+def _drop_multi_slice_tests(tests: list[Any] | None) -> list[Any] | None:
+    """Removes multi-slice TPU tests from the given list."""
+    if not tests:
+        return tests
+    return [t for t in tests if not testkit.requires_multiple_nodepools(t)]
+
+
+def _drop_single_slice_multi_host_tests(
+    tests: list[Any] | None,
+) -> list[Any] | None:
+    """Removes the multi-host TPU tests that run within one slice."""
+    if not tests:
+        return tests
+    return [
+        t
+        for t in tests
+        if not testkit.requires_whole_slice(t)
+        or testkit.requires_multiple_nodepools(t)
+    ]
+
+
+def _multi_slice_skip_reason(
+    nodepools: str | None,
+    scheduler_obj: BaseScheduler,
+    nodes_under_test: list[str],
+) -> str | None:
+    """Returns why the multi-slice TPU tests cannot run, or None if they can.
+
+    All passed node pools must share one topology, and two or more of them
+    must have no busy node.
+    """
+    if len(set(_parse_str_to_list(nodepools) or [])) < 2:
+        return "they need two or more --nodepools"
+    topologies = scheduler_obj.get_tpu_nodepool_topologies()
+    if not topologies:
+        return "no TPU topology was found for the --nodepools"
+    if len(set(topologies.values())) > 1:
+        pools_by_topology: dict[str, list[str]] = {}
+        for pool, topology in sorted(topologies.items()):
+            pools_by_topology.setdefault(topology, []).append(pool)
+        groups = "; ".join(
+            f"{topology}: {format_names(pools)}"
+            for topology, pools in sorted(
+                pools_by_topology.items(), key=lambda item: -len(item[1])
+            )
+        )
+        return f"all --nodepools must share one topology, got {groups}"
+    idle_pools = scheduler_obj.get_idle_tpu_nodepools(nodes_under_test)
+    if len(idle_pools) < 2:
+        return f"they need two or more idle --nodepools, got {len(idle_pools)}"
+    return None
+
+
+def _drop_unprovisioned_multi_slice_tests(
+    scheduler_obj: BaseScheduler,
+    tests: list[dict[str, Any]] | None,
+    active_tests: list[str] | None,
+) -> tuple[list[dict[str, Any]] | None, list[str] | None, list[str]]:
+    """Drops the multi-slice TPU tests if too few slices were provisioned.
+
+    A dynamic node pool whose Slice fails to provision is dropped after the
+    tests were picked, which can leave fewer than two slices.
+
+    Returns:
+      The tests and active tests left to run, and the names of the dropped
+      tests (empty if none were dropped).
+
+    Raises:
+      ChsValidationError: If no test is left to run.
+    """
+    names = [
+        _get_test_name(t)
+        for t in tests or []
+        if testkit.requires_multiple_nodepools(t)
+    ]
+    if not names:
+        return tests, active_tests, []
+    reason = _multi_slice_skip_reason(
+        getattr(scheduler_obj, "nodepools_arg", None),
+        scheduler_obj,
+        scheduler_obj.get_nodes_under_test(),
+    )
+    if not reason:
+        return tests, active_tests, []
+    logger.warning(
+        "Skipping TPU test(s) %s after dynamic slice provisioning: %s.",
+        ", ".join(names),
+        reason,
+    )
+    tests = _drop_multi_slice_tests(tests)
+    if active_tests is not None:
+        active_tests = [name for name in active_tests if name not in names]
+    if not tests or active_tests == []:
+        raise ex.ChsValidationError(
+            f"No tests are left to run: {', '.join(names)} skipped after "
+            f"dynamic slice provisioning ({reason})."
+        )
+    return tests, active_tests, names
+
+
 def _validate_cli_args(
     suite: str | None,
     tests: str | None,
@@ -913,6 +1014,16 @@ def run_action(
                         run_id=run_id,
                     )
                     scheduler_obj.apply_scheduler_resources()
+                    tests, active_tests, dropped_tests = (
+                        _drop_unprovisioned_multi_slice_tests(
+                            scheduler_obj, tests, active_tests
+                        )
+                    )
+                    if dropped_tests:
+                        # runs.json and the Bill of Health list the run's tests.
+                        ramble_manager.update_run_entry(
+                            {"tests": tests, "active_tier_tests": active_tests}
+                        )
 
                 ramble_manager.create_workspace()
 
@@ -2007,17 +2118,24 @@ def run(
         )
         nodes_under_test = scheduler_obj.get_nodes_under_test()
 
+        single_slice_multi_host_tests = [
+            t
+            for t in multi_host_tests
+            if not testkit.requires_multiple_nodepools(t)
+        ]
         if (
             nodes_under_test
-            and multi_host_tests
+            and single_slice_multi_host_tests
             and single_host_tests
             and scheduler_obj.partially_busy_slices
         ):
-            parsed_tests = _drop_multi_host_tests(parsed_tests)
-            active_tier_tests = _drop_multi_host_tests(active_tier_tests)
+            parsed_tests = _drop_single_slice_multi_host_tests(parsed_tests)
+            active_tier_tests = _drop_single_slice_multi_host_tests(
+                active_tier_tests
+            )
             scheduled_tests = active_tier_tests or parsed_tests
             skipped_test_names = ", ".join(
-                f"'{_get_test_name(t)}'" for t in multi_host_tests
+                f"'{_get_test_name(t)}'" for t in single_slice_multi_host_tests
             )
             for pool_name in scheduler_obj.partially_busy_slices:
                 logger.warning(
@@ -2027,6 +2145,40 @@ def run(
                     skipped_test_names,
                 )
 
+        # With no node left, the run fails below; a skip warning first would
+        # only confuse.
+        multi_slice_tests = (
+            [
+                _get_test_name(t)
+                for t in parsed_tests or []
+                if testkit.requires_multiple_nodepools(t)
+            ]
+            if nodes_under_test
+            else []
+        )
+        multi_slice_skip_reason = (
+            _multi_slice_skip_reason(nodepools, scheduler_obj, nodes_under_test)
+            if multi_slice_tests
+            else None
+        )
+        if multi_slice_skip_reason:
+            logger.warning(
+                "Skipping TPU test(s) %s: %s.",
+                ", ".join(multi_slice_tests),
+                multi_slice_skip_reason,
+            )
+            parsed_tests = _drop_multi_slice_tests(parsed_tests)
+            active_tier_tests = _drop_multi_slice_tests(active_tier_tests)
+            scheduled_tests = active_tier_tests or parsed_tests
+        elif multi_slice_tests and not scheduler_obj.require_whole_slices:
+            for pool_name in scheduler_obj.partially_busy_slices:
+                logger.warning(
+                    "Slice '%s' is partially busy. Multi-slice test(s) %s "
+                    "will run without it.",
+                    pool_name,
+                    ", ".join(f"'{name}'" for name in multi_slice_tests),
+                )
+
     if not nodes_under_test:
         reasons = "".join(
             f" Skipped node '{node}': {reason}"
@@ -2034,6 +2186,16 @@ def run(
         )
         raise ex.NoNodesProvidedException(
             f"No valid nodes remain available for testing.{reasons}"
+        )
+    if not scheduled_tests:
+        skipped = (
+            f": {', '.join(multi_slice_tests)} skipped "
+            f"({multi_slice_skip_reason})"
+            if multi_slice_skip_reason
+            else ""
+        )
+        raise ex.ChsValidationError(
+            f"No valid tests can be scheduled on this cluster{skipped}."
         )
 
     cluster_name = utils.get_sanitized_cluster_name(scheduler_obj)

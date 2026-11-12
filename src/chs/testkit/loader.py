@@ -123,8 +123,17 @@ def _module_name(test_name: str) -> str:
     return f"{_MODULE_NAMESPACE}.{test_name.replace('-', '_')}"
 
 
-def requires_whole_slice(test: dict[str, Any] | str) -> bool:
-    """Returns True if the given test requires an entire TPU slice."""
+def _plugin_flag(test: dict[str, Any] | str, flag: str) -> bool:
     name = test.get("name") if isinstance(test, dict) else str(test)
     plugin = load_plugin(name) if name else None
-    return bool(getattr(plugin, "requires_whole_slice", False))
+    return bool(getattr(plugin, flag, False))
+
+
+def requires_whole_slice(test: dict[str, Any] | str) -> bool:
+    """Returns True if the given test requires an entire TPU slice."""
+    return _plugin_flag(test, "requires_whole_slice")
+
+
+def requires_multiple_nodepools(test: dict[str, Any] | str) -> bool:
+    """Returns True if the given test needs two or more --nodepools."""
+    return _plugin_flag(test, "requires_multiple_nodepools")

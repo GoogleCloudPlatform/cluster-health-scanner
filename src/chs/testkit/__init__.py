@@ -15,6 +15,7 @@
 from chs.testkit.base import (
     BaseTestPlugin,
     MultiNodePlugin,
+    MultiSlicePlugin,
     SingleNodePlugin,
     SlicePlugin,
 )
@@ -23,6 +24,7 @@ from chs.testkit.loader import (
     available_tests,
     clear_cache,
     load_plugin,
+    requires_multiple_nodepools,
     requires_whole_slice,
 )
 from chs.testkit.spec import (
@@ -37,6 +39,7 @@ from chs.testkit.thresholds import build_thresholds
 __all__ = [
     "BaseTestPlugin",
     "MultiNodePlugin",
+    "MultiSlicePlugin",
     "SingleNodePlugin",
     "SlicePlugin",
     "ExperimentSpec",
@@ -49,5 +52,6 @@ __all__ = [
     "build_thresholds",
     "clear_cache",
     "load_plugin",
+    "requires_multiple_nodepools",
     "requires_whole_slice",
 ]

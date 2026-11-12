@@ -244,6 +244,13 @@ class KubernetesJob(WorkflowManagerBase):
         "'false' for tests whose pods are independent",
     )
 
+    workflow_manager_variable(
+        name="host_network",
+        default="",
+        description="Set to 'true' to run pods in the network namespace of "
+        "their node",
+    )
+
     def __init__(self, file_path):
         super().__init__(file_path)
         self._job_vars_by_experiment_run_dir = {}
@@ -601,9 +608,18 @@ class KubernetesJob(WorkflowManagerBase):
             priv_key, pub_key = self._generate_ssh_keys()
         suspend = expander.expand_var_name("suspend_job")
         suspend_section = "suspend: true" if suspend == "true" else ""
+        host_network_section = (
+            textwrap.indent(
+                "hostNetwork: true\ndnsPolicy: ClusterFirstWithHostNet",
+                " " * _POD_SPEC_INDENT,
+            )
+            if expander.expand_var_name("host_network") == "true"
+            else ""
+        )
 
         return {
             "suspend_section": suspend_section,
+            "host_network_section": host_network_section,
             "custom_resources_section": custom_res,
             "pod_resource_claims_section": pod_claims,
             "job_labels_section": jl,

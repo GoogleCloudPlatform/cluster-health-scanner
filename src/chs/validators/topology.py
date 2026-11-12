@@ -23,7 +23,8 @@ class TpuTopologyValidator(Validator):
     """Validates TPU topology requirements.
 
     On Kubernetes, single-host TPU tests support targeting individual nodes with
-    --nodes, while multi-host TPU tests require whole slices via --nodepools.
+    --nodes, multi-host TPU tests require whole slices via --nodepools, and
+    multi-slice TPU tests require two or more --nodepools of the same topology.
 
     TPUs are not supported on Slurm; no TPU platform lists the Slurm scheduler,
     so TestsValidator rejects TPU tests there.
@@ -40,19 +41,32 @@ class TpuTopologyValidator(Validator):
         tests = config.get("tests") or []
         nodes_arg = getattr(scheduler_obj, "nodes_arg", None)
 
-        if scheduler_name == "kubernetes":
-            if (
-                nodes_arg
-                and tests
-                and all(testkit.requires_whole_slice(t) for t in tests)
+        if scheduler_name == "kubernetes" and tests:
+            if all(testkit.requires_multiple_nodepools(t) for t in tests):
+                nodepools_arg = getattr(scheduler_obj, "nodepools_arg", None)
+                nodepools = {
+                    pool.strip()
+                    for pool in (nodepools_arg or "").split(",")
+                    if pool.strip()
+                }
+                if len(nodepools) < 2:
+                    return [
+                        f"TPU multi-slice test(s) {_test_names(tests)} "
+                        "require two or more node pools of the same topology "
+                        "(use --nodepools <pool-a>,<pool-b>)."
+                    ]
+            if nodes_arg and all(
+                testkit.requires_whole_slice(t) for t in tests
             ):
-                names = ", ".join(
-                    f"'{t.get('name') if isinstance(t, dict) else t}'"
-                    for t in tests
-                )
                 return [
-                    f"TPU multi-host test(s) {names} require an entire "
-                    "slice (use --nodepools)."
+                    f"TPU multi-host test(s) {_test_names(tests)} require an "
+                    "entire slice (use --nodepools)."
                 ]
 
         return []
+
+
+def _test_names(tests: list[Any]) -> str:
+    return ", ".join(
+        f"'{t.get('name') if isinstance(t, dict) else t}'" for t in tests
+    )

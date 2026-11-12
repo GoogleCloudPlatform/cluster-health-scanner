@@ -265,6 +265,7 @@ __BOH_OVERVIEW_RAW_DATA_JSON__
             const has_error = nodeTestErrorSet.has(`${node.node_name}|${t.display_name}`);
             nodeTestStatusMap[`${node.node_name}|${t.display_name}`] = {
               is_met: t.is_met,
+              no_threshold: t.no_threshold,
               has_breach: has_breach,
               has_error: has_error,
               status_str: t.status_str
@@ -462,7 +463,7 @@ __BOH_OVERVIEW_RAW_DATA_JSON__
         if (currentStatusFilter === 'healthy') {
           matchingTests = matchingTests.filter(t => {
             const hasTestBreach = isBreachStatus(t.status_str);
-            return t.is_met && !hasTestBreach;
+            return (t.is_met || t.no_threshold) && !hasTestBreach;
           });
           if (matchingTests.length === 0) return;
         }
@@ -489,7 +490,7 @@ __BOH_OVERVIEW_RAW_DATA_JSON__
               ${displayTests.map(t => `
                 <div class="px-2.5 py-1.5 rounded bg-slate-50 border border-slate-200/60 flex items-center justify-between gap-2 text-xs">
                   <span class="text-slate-800 font-medium flex-1 break-words whitespace-normal">${t.display_name}</span>
-                  <span class="${t.is_met ? 'text-emerald-700 font-bold' : 'text-red-600 font-bold'} text-[11px] shrink-0 whitespace-nowrap">
+                  <span class="${t.is_met ? 'text-emerald-700 font-bold' : t.no_threshold ? 'text-slate-600 font-bold' : 'text-red-600 font-bold'} text-[11px] shrink-0 whitespace-nowrap">
                     ${t.status_str}
                   </span>
                   ${t.status_detail ? helpTooltip(t.status_detail) : ''}
@@ -689,7 +690,7 @@ __BOH_OVERVIEW_RAW_DATA_JSON__
             if (matchingKeys.length === 0) return false;
             return matchingKeys.every(k => {
               const ts = nodeTestStatusMap[k];
-              return ts && ts.is_met && !ts.has_breach;
+              return ts && (ts.is_met || ts.no_threshold) && !ts.has_breach;
             });
           });
         }

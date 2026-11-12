@@ -29,9 +29,13 @@ import tempfile
 import unittest
 from unittest import mock
 
+from chs.core.plugin_base import TestPlugin
+from chs.core.plugin_manager import PluginManager
 from chs.testkit import NodeGrouping
 from chs.testkit import TestRequest, available_tests, load_plugin
+from chs.testkit import requires_multiple_nodepools, requires_whole_slice
 from chs.testkit import context
+from chs.utils import suites as suite_utils
 from chs.utils import topology as topology_utils
 
 TOPOLOGY_FILENAME = "topology.json"
@@ -120,6 +124,16 @@ class ShippedPackageTest(unittest.TestCase):
                 self.assertTrue(p.category, "No category.")
                 self.assertTrue(p.description, "No description.")
                 self.assertTrue(p.long_description, "No long description.")
+
+    def test_every_package_reports_its_results_in_a_detail_table(self):
+        """The HTML report shows no results of a test without one."""
+        report_plugins = PluginManager()
+        for name in self.tests:
+            with self.subTest(test=name):
+                self.assertIsNot(
+                    type(report_plugins.get_plugin(name)).get_detail_data,
+                    TestPlugin.get_detail_data,
+                )
 
     def test_a_workload_is_never_a_bare_string(self):
         """A string would iterate character by character further down."""
@@ -879,6 +893,76 @@ class TpuCollectivesTest(unittest.TestCase):
                 "__MULTIPLIER__",
             ):
                 self.assertNotIn(token, escaped)
+
+
+def _two_single_host_pools_request(**overrides):
+    return request(
+        nodes=["node-a", "node-b"],
+        tpu_slices={"pool-a": ["node-a"], "pool-b": ["node-b"]},
+        tpu_slice_topologies={"pool-a": "2x2", "pool-b": "2x2"},
+        tpu_static_single_host_pools=["pool-a", "pool-b"],
+        tpu_node_addresses={"node-a": "10.0.0.1", "node-b": "10.0.0.2"},
+        **overrides,
+    )
+
+
+class TpuDcnCollectivesTest(unittest.TestCase):
+    """The multi-slice TPU DCN collectives test."""
+
+    def setUp(self):
+        self.plugin = plugin("tpu-dcn-collectives")
+
+    def test_it_needs_whole_slices_from_two_or_more_nodepools(self):
+        self.assertTrue(requires_whole_slice("tpu-dcn-collectives"))
+        self.assertTrue(requires_multiple_nodepools("tpu-dcn-collectives"))
+        self.assertFalse(requires_multiple_nodepools("tpu-collectives"))
+
+    def test_it_is_in_no_suite(self):
+        for suite in suite_utils.get_all_suites():
+            with self.subTest(suite=suite):
+                tests = suite_utils.load_suite(suite).get("tests", [])
+                self.assertNotIn(
+                    "tpu-dcn-collectives", [t.get("name") for t in tests]
+                )
+
+    def test_two_single_host_pools_build_one_multi_slice_experiment(self):
+        with stub_config(timeout=600, deadline=600):
+            specs = self.plugin.build(_two_single_host_pools_request())
+
+        self.assertEqual(1, len(specs))
+        self.assertEqual(
+            "chs-run-tpu-dcn-collectives-dcn_all_reduce", specs[0].name
+        )
+        group = specs[0].context["variables"]
+        self.assertEqual(
+            "node-a=0:0,node-b=1:0", group["multislice_node_roles"]
+        )
+        self.assertEqual(
+            "0=10.0.0.1;1=10.0.0.2", group["multislice_slice_hosts"]
+        )
+        self.assertEqual("0=pool-a;1=pool-b", group["multislice_slice_pools"])
+        self.assertIn("name: dcn_all_reduce", group["benchmarks_yaml_escaped"])
+
+    def test_pods_run_on_the_node_network(self):
+        """Ramble hands the workflow manager's empty default to the plugin."""
+        req = _two_single_host_pools_request(
+            machine_type="ct6e-standard-4t", host_network=""
+        )
+
+        specs = self.plugin.build(req)
+
+        self.assertEqual("true", specs[0].context["variables"]["host_network"])
+
+    def test_one_failed_pod_stops_the_job(self):
+        """Ramble hands the workflow manager's 'false' default to the plugin."""
+        req = _two_single_host_pools_request(fail_job_on_pod_failure="false")
+
+        with stub_config(timeout=600, deadline=600):
+            specs = self.plugin.build(req)
+
+        self.assertEqual(
+            "true", specs[0].context["variables"]["fail_job_on_pod_failure"]
+        )
 
 
 class GpuAndTpuPackageDeclarationsTest(unittest.TestCase):

@@ -453,6 +453,72 @@ class TestValidators(unittest.TestCase):
         )
         self.assertEqual(errors, [])
 
+    def validate_multi_slice_tests(self, tests, nodepools_arg, nodes_arg=None):
+        return validators.topology.TpuTopologyValidator().validate(
+            {
+                "machine_type": "ct6e-standard-4t",
+                "scheduler": "kubernetes",
+                "scheduler_obj": mock.Mock(
+                    nodes_arg=nodes_arg,
+                    nodelists_arg=None,
+                    nodepools_arg=nodepools_arg,
+                ),
+                "tests": tests,
+            }
+        )
+
+    def test_tpu_topology_validator_multi_slice_needs_two_nodepools(self):
+        for nodepools_arg in (
+            None,
+            "pool1",
+            "pool1,",
+            "pool1,pool1",
+            "pool1, pool1",
+        ):
+            with self.subTest(nodepools_arg=nodepools_arg):
+                errors = self.validate_multi_slice_tests(
+                    ["tpu-dcn-collectives"], nodepools_arg
+                )
+
+                self.assertEqual(
+                    errors,
+                    [
+                        "TPU multi-slice test(s) 'tpu-dcn-collectives' "
+                        "require two or more node pools of the same topology "
+                        "(use --nodepools <pool-a>,<pool-b>)."
+                    ],
+                )
+
+    def test_tpu_topology_validator_multi_slice_on_nodes_asks_for_two_pools(
+        self,
+    ):
+        errors = self.validate_multi_slice_tests(
+            ["tpu-dcn-collectives"], None, nodes_arg="node1,node2"
+        )
+
+        self.assertEqual(
+            errors,
+            [
+                "TPU multi-slice test(s) 'tpu-dcn-collectives' "
+                "require two or more node pools of the same topology "
+                "(use --nodepools <pool-a>,<pool-b>)."
+            ],
+        )
+
+    def test_tpu_topology_validator_multi_slice_runs_on_two_nodepools(self):
+        errors = self.validate_multi_slice_tests(
+            ["tpu-dcn-collectives"], "pool1,pool2"
+        )
+
+        self.assertEqual(errors, [])
+
+    def test_tpu_topology_validator_leaves_mixed_multi_slice_to_cli(self):
+        errors = self.validate_multi_slice_tests(
+            ["tpu-info", "tpu-dcn-collectives"], "pool1"
+        )
+
+        self.assertEqual(errors, [])
+
     def test_tpu_topology_validator_leaves_slurm_to_platform_support(self):
         """TPUs are not supported on Slurm; TestsValidator rejects them."""
         v = validators.topology.TpuTopologyValidator()

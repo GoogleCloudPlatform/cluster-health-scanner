@@ -110,6 +110,13 @@ class TestPlugin(ABC):
         """Maps metric names (raw or aliased) to canonical display units."""
         return {}
 
+    def get_report_metric(self) -> str | None:
+        """Returns the metric the PDF shows per host when no threshold applies.
+
+        None, the default, shows only each host's status.
+        """
+        return None
+
     def get_relative_fom_keys(self) -> list[tuple[str, str]]:
         """For relative tests, returns list of (achieved_fom_key,
         peak_fom_key)."""

@@ -21,6 +21,7 @@ FAILED instead of turning into UNKNOWN.
 
 import ast
 import os
+import tempfile
 import unittest
 
 import yaml
@@ -558,6 +559,80 @@ class NodeStatusRulesTest(unittest.TestCase):
         card = data["test_suite_breakdown"][0]
         self.assertEqual(card["status_badge"], "1 MISSING METRICS")
         self.assertEqual(card["badge_style"], "badge-slate")
+
+
+class TestsWithoutThresholdsTest(unittest.TestCase):
+    """Reports of a test no threshold applies to, like tpu-dcn-collectives."""
+
+    @staticmethod
+    def _dcn(node, *, bandwidth=None, error=None):
+        res = _result(
+            "tpu-dcn-collectives",
+            pb.RESULT_STATUS_UNKNOWN,
+            nodes=(node,),
+            test_level="dcn_all_reduce",
+        )
+        if bandwidth is not None:
+            _metric(
+                res, "Peak Bandwidth per host (median)", bandwidth, context=node
+            )
+        if error is not None:
+            _metric(res, "TPU OOM Error Detected", context=node, text=error)
+        return res
+
+    def test_a_host_without_thresholds_is_neither_met_nor_failed(self):
+        data = HtmlReportGenerator().generate_report_data(
+            _boh(self._dcn(NODE, bandwidth=290.0))
+        )
+
+        node_info = data["node_insights"][0]
+        self.assertEqual(node_info["status"], "HEALTHY")
+        (test,) = node_info["tests"]
+        self.assertEqual(test["status_str"], "• EXECUTED (No thresholds set)")
+        self.assertFalse(test["is_met"])
+        self.assertTrue(test["no_threshold"])
+
+    def test_a_test_with_thresholds_is_not_flagged(self):
+        res = _result("tpu-hbm", MET)
+        _metric(res, "Bandwidth (median)", 1200.0, context=NODE, vc_status=MET)
+
+        data = HtmlReportGenerator().generate_report_data(_boh(res))
+
+        (test,) = data["node_insights"][0]["tests"]
+        self.assertTrue(test["is_met"])
+        self.assertFalse(test["no_threshold"])
+
+    def test_the_page_shows_such_hosts_as_healthy_in_neutral_grey(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "boh.html")
+            HtmlReportGenerator().save_html(
+                _boh(self._dcn(NODE, bandwidth=290.0)), path
+            )
+            with open(path) as f:
+                page = f.read()
+
+        self.assertIn("(t.is_met || t.no_threshold) && !hasTestBreach", page)
+        self.assertIn("t.no_threshold ? 'text-slate-600 font-bold'", page)
+        # The detailed reports' Healthy filter reads the same flag.
+        self.assertIn("no_threshold: t.no_threshold", page)
+        self.assertIn("(ts.is_met || ts.no_threshold) && !ts.has_breach", page)
+
+    def test_a_host_that_only_logged_errors_did_not_execute(self):
+        boh = _boh(
+            self._dcn("node-0", bandwidth=290.0),
+            self._dcn("node-1", error="transient OOM"),
+        )
+
+        (summary,) = aggregate_boh_summary(boh).test_summaries
+        self.assertTrue(summary.group_has_no_thresholds)
+        self.assertEqual(summary.failed_to_execute, 1)
+        self.assertEqual(summary.failed_to_execute_resources, ["node-1"])
+        card = HtmlReportGenerator().generate_report_data(boh)[
+            "test_suite_breakdown"
+        ][0]
+        self.assertEqual(
+            card["ratio_str"], "1 / 2 nodes executed (No thresholds set)"
+        )
 
 
 if __name__ == "__main__":

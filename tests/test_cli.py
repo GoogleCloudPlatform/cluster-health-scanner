@@ -43,6 +43,7 @@ from chs.cli import background_cleanup
 from chs.cli import list_formatting
 from chs.protos import bill_of_health_pb2 as pb
 from chs.ramble_manager import RambleManager
+from chs.schedulers.base import TpuSliceSummary
 from chs.utils.k8s_client import KubeError
 from chs.utils.tests import TestsMap as _TestsMap
 
@@ -55,6 +56,7 @@ MOCK_CUSTOM_WORKSPACE_NAME = "20230101-120000_mockcluster-custom-mockhash"
 # A workspace name with a real 4-char suffix, and its telemetry run ID.
 MOCK_TELEMETRY_WORKSPACE_NAME = "20230101-120000_mockcluster-lite-a3f9"
 MOCK_TELEMETRY_RUN_ID = "20230101-120000-a3f9"
+_MULTI_SLICE_SKIPPED_WARNING = "Skipping TPU test(s) %s: %s."
 
 
 def _analyze_in_guard(app_data, run_id, scheduler):
@@ -963,6 +965,278 @@ class TestCli(unittest.TestCase):
             self.assertIn("tpu-info", test_names)
             self.assertNotIn("tpu-collectives", test_names)
 
+    def _run_tpu_tests(
+        self,
+        tests,
+        nodepools,
+        nodepool_topologies,
+        idle_nodepool_count=2,
+        partially_busy_slices=None,
+    ):
+        """Runs TPU tests on node pools of which the given count is idle."""
+        self.mock_app_data.get_workspaces_dir.return_value = (
+            "/mocked/workspaces"
+        )
+        self.mock_app_data.get_latest_run_id.return_value = None
+        self.mock_rm_instance.execute_experiments.return_value = ["job1"]
+        self.mock_scheduler.name = "kubernetes"
+        self.mock_scheduler.nodepools_arg = nodepools
+        self.mock_scheduler.detect_nodes_hardware.return_value = [
+            "tpu7x-standard-4t"
+        ]
+        self.mock_scheduler.get_tpu_nodepool_topologies.return_value = (
+            nodepool_topologies
+        )
+        self.mock_scheduler.get_tpu_slice_summary.return_value = (
+            TpuSliceSummary(
+                slice_type="static",
+                topologies={"2x2x1": idle_nodepool_count},
+                nodepool_count=idle_nodepool_count,
+            )
+        )
+        self.mock_scheduler.get_idle_tpu_nodepools.return_value = {
+            f"idle-pool-{i}" for i in range(idle_nodepool_count)
+        }
+        self.mock_scheduler.partially_busy_slices = partially_busy_slices or {}
+
+        with (
+            mock.patch("chs.cli._analyze_action"),
+            mock.patch("chs.cli.logger.warning") as mock_warning,
+            mock.patch("chs.cli.detect_scheduler", return_value="kubernetes"),
+            mock.patch(
+                "chs.utils.tests.get_all_supported_machine_types",
+                return_value=["tpu7x-standard-4t"],
+            ),
+            mock.patch(
+                "chs.utils.tests.get_all_supported_tests",
+                return_value=[
+                    "tpu-info",
+                    "tpu-collectives",
+                    "tpu-dcn-collectives",
+                ],
+            ),
+            mock.patch(
+                "chs.utils.tests.get_tests_map",
+                return_value=_TestsMap(
+                    data={
+                        "kubernetes": {
+                            "tpu7x-standard-4t": [
+                                "tpu-info",
+                                "tpu-collectives",
+                                "tpu-dcn-collectives",
+                            ],
+                        }
+                    }
+                ),
+            ),
+        ):
+            result = self.runner.invoke(
+                cli.cli,
+                [
+                    "run",
+                    "--tests",
+                    tests,
+                    "--nodepools",
+                    nodepools,
+                    "--auto-approve",
+                ],
+                standalone_mode=False,
+            )
+        return result, mock_warning
+
+    def _configured_test_names(self):
+        configured_tests = self.mock_rm_instance.configure_workspace.call_args[
+            0
+        ][1]
+        return [t.get("name") for t in configured_tests]
+
+    def test_run_tpu_skips_multi_slice_with_one_nodepool(self):
+        result, mock_warning = self._run_tpu_tests(
+            "tpu-info,tpu-dcn-collectives", "pool1", {"pool1": "2x2x1"}
+        )
+
+        self.assertEqual(result.exit_code, 0, result.exception)
+        mock_warning.assert_any_call(
+            _MULTI_SLICE_SKIPPED_WARNING,
+            "tpu-dcn-collectives",
+            "they need two or more --nodepools",
+        )
+        self.assertEqual(self._configured_test_names(), ["tpu-info"])
+
+    def test_run_tpu_skips_multi_slice_with_a_repeated_nodepool(self):
+        result, mock_warning = self._run_tpu_tests(
+            "tpu-info,tpu-dcn-collectives", "pool1,pool1", {"pool1": "2x2x1"}
+        )
+
+        self.assertEqual(result.exit_code, 0, result.exception)
+        mock_warning.assert_any_call(
+            _MULTI_SLICE_SKIPPED_WARNING,
+            "tpu-dcn-collectives",
+            "they need two or more --nodepools",
+        )
+        self.assertEqual(self._configured_test_names(), ["tpu-info"])
+
+    def test_run_tpu_skips_multi_slice_on_nodepools_without_a_topology(self):
+        result, mock_warning = self._run_tpu_tests(
+            "tpu-info,tpu-dcn-collectives", "pool1,pool2", {}
+        )
+
+        self.assertEqual(result.exit_code, 0, result.exception)
+        mock_warning.assert_any_call(
+            _MULTI_SLICE_SKIPPED_WARNING,
+            "tpu-dcn-collectives",
+            "no TPU topology was found for the --nodepools",
+        )
+        self.assertEqual(self._configured_test_names(), ["tpu-info"])
+
+    def test_run_tpu_skips_multi_slice_on_nodepools_of_different_topologies(
+        self,
+    ):
+        result, mock_warning = self._run_tpu_tests(
+            "tpu-info,tpu-dcn-collectives",
+            "pool1,pool2,pool3",
+            {"pool1": "2x2x1", "pool2": "2x2x1", "pool3": "2x2x2"},
+            idle_nodepool_count=3,
+        )
+
+        self.assertEqual(result.exit_code, 0, result.exception)
+        mock_warning.assert_any_call(
+            _MULTI_SLICE_SKIPPED_WARNING,
+            "tpu-dcn-collectives",
+            "all --nodepools must share one topology, got 2x2x1: pool1, "
+            "pool2; 2x2x2: pool3",
+        )
+        self.assertEqual(self._configured_test_names(), ["tpu-info"])
+
+    def test_multi_slice_topology_warning_shortens_long_pool_lists(self):
+        scheduler = mock.Mock()
+        scheduler.get_tpu_nodepool_topologies.return_value = {
+            f"pool-{i:02d}": "2x2x2" if i >= 34 else "2x2x1" for i in range(36)
+        }
+        nodepools = ",".join(f"pool-{i:02d}" for i in range(36))
+
+        reason = cli._multi_slice_skip_reason(nodepools, scheduler, ["n1"])
+
+        self.assertEqual(
+            reason,
+            "all --nodepools must share one topology, got 2x2x1: pool-00, "
+            "pool-01, pool-02 and 31 others; 2x2x2: pool-34, pool-35",
+        )
+
+    def test_run_tpu_with_no_idle_node_fails_without_a_multi_slice_warning(
+        self,
+    ):
+        self.mock_scheduler.get_nodes_under_test.return_value = []
+        self.mock_scheduler.node_skip_reasons = {"node1": "TPUs are busy."}
+
+        result, mock_warning = self._run_tpu_tests(
+            "tpu-dcn-collectives",
+            "pool1,pool2",
+            {"pool1": "2x2x1", "pool2": "2x2x1"},
+            idle_nodepool_count=0,
+        )
+
+        self.assertIsInstance(
+            result.exception, exceptions.NoNodesProvidedException
+        )
+        self.assertNotIn(
+            _MULTI_SLICE_SKIPPED_WARNING,
+            [c.args[0] for c in mock_warning.call_args_list],
+        )
+
+    def test_run_tpu_skips_multi_slice_when_one_nodepool_is_idle(self):
+        result, mock_warning = self._run_tpu_tests(
+            "tpu-info,tpu-dcn-collectives",
+            "pool1,pool2",
+            {"pool1": "2x2x1", "pool2": "2x2x1"},
+            idle_nodepool_count=1,
+        )
+
+        self.assertEqual(result.exit_code, 0, result.exception)
+        mock_warning.assert_any_call(
+            _MULTI_SLICE_SKIPPED_WARNING,
+            "tpu-dcn-collectives",
+            "they need two or more idle --nodepools, got 1",
+        )
+        self.assertEqual(self._configured_test_names(), ["tpu-info"])
+
+    def test_run_tpu_keeps_multi_slice_beside_a_partially_busy_nodepool(
+        self,
+    ):
+        result, mock_warning = self._run_tpu_tests(
+            "tpu-info,tpu-dcn-collectives",
+            "pool1,pool2,pool3",
+            {"pool1": "2x2x1", "pool2": "2x2x1", "pool3": "2x2x1"},
+            partially_busy_slices={"pool3": ["node5"]},
+        )
+
+        self.assertEqual(result.exit_code, 0, result.exception)
+        mock_warning.assert_any_call(
+            "Slice '%s' is partially busy. Multi-slice test(s) %s will run "
+            "without it.",
+            "pool3",
+            "'tpu-dcn-collectives'",
+        )
+        self.assertEqual(
+            self._configured_test_names(), ["tpu-info", "tpu-dcn-collectives"]
+        )
+
+    def test_run_tpu_drops_only_single_slice_multi_host_tests_when_busy(
+        self,
+    ):
+        result, mock_warning = self._run_tpu_tests(
+            "tpu-info,tpu-collectives,tpu-dcn-collectives",
+            "pool1,pool2,pool3",
+            {"pool1": "2x2x1", "pool2": "2x2x1", "pool3": "2x2x1"},
+            partially_busy_slices={"pool3": ["node5"]},
+        )
+
+        self.assertEqual(result.exit_code, 0, result.exception)
+        mock_warning.assert_any_call(
+            "Slice '%s' is partially busy. Multi-host test(s) %s "
+            "require full slices and were omitted from this run.",
+            "pool3",
+            "'tpu-collectives'",
+        )
+        self.assertEqual(
+            self._configured_test_names(), ["tpu-info", "tpu-dcn-collectives"]
+        )
+
+    def test_run_tpu_fails_when_only_a_skipped_multi_slice_test_is_left(self):
+        result, _ = self._run_tpu_tests(
+            "tpu-dcn-collectives",
+            "pool1,pool2",
+            {"pool1": "2x2x1", "pool2": "2x2x1"},
+            idle_nodepool_count=1,
+        )
+
+        self.assertIsInstance(result.exception, exceptions.ChsValidationError)
+        self.assertEqual(
+            str(result.exception),
+            "No valid tests can be scheduled on this cluster: "
+            "tpu-dcn-collectives skipped (they need two or more idle "
+            "--nodepools, got 1).",
+        )
+        self.mock_rm_instance.configure_workspace.assert_not_called()
+
+    def test_run_tpu_keeps_multi_slice_on_idle_nodepools_of_one_topology(
+        self,
+    ):
+        result, mock_warning = self._run_tpu_tests(
+            "tpu-info,tpu-dcn-collectives",
+            "pool1,pool2",
+            {"pool1": "2x2x1", "pool2": "2x2x1"},
+        )
+
+        self.assertEqual(result.exit_code, 0, result.exception)
+        self.assertNotIn(
+            _MULTI_SLICE_SKIPPED_WARNING,
+            [c.args[0] for c in mock_warning.call_args_list],
+        )
+        self.assertEqual(
+            self._configured_test_names(), ["tpu-info", "tpu-dcn-collectives"]
+        )
+
     @mock.patch("chs.cli._analyze_action")
     def test_run_tpu_full_cluster_runs_multi_host(self, mock_analyze_action):
         """Test full-cluster TPU run schedules multi-host tests w/o flags."""
@@ -1566,6 +1840,102 @@ class TestCli(unittest.TestCase):
                     ],
                     experimental,
                 )
+
+    def _run_action_after_provisioning(
+        self, tests, idle_pools, active_tests=None
+    ):
+        """Runs run_action as if provisioning left only idle_pools usable."""
+        scheduler = mock.Mock()
+        scheduler.name = "kubernetes"
+        scheduler.nodepools_arg = "pool1,pool2"
+        scheduler.setup_scheduler_resources.side_effect = (
+            lambda workspace_config_dir=None, tests=None, **kwargs: tests
+        )
+        scheduler.get_nodes_under_test.return_value = ["n1", "n2"]
+        scheduler.get_tpu_nodepool_topologies.return_value = {
+            pool: "4x4x4" for pool in idle_pools
+        }
+        scheduler.get_idle_tpu_nodepools.return_value = set(idle_pools)
+        self.mock_rm_instance.execute_experiments.return_value = ["job1"]
+        with mock.patch("chs.cli.logger.warning") as mock_warning:
+            cli.run_action(
+                suite="custom",
+                scheduler_obj=scheduler,
+                tests=tests,
+                workspace_name="test_ws",
+                workspaces_base_dir="/tmp/test_ws",
+                machine_type="tpu7x-standard-4t",
+                active_tests=(
+                    [t["name"] for t in tests]
+                    if active_tests is None
+                    else active_tests
+                ),
+            )
+        return mock_warning
+
+    def test_run_action_drops_multi_slice_tests_a_failed_slice_left_alone(
+        self,
+    ):
+        mock_warning = self._run_action_after_provisioning(
+            [{"name": "tpu-info"}, {"name": "tpu-dcn-collectives"}],
+            idle_pools=["pool1"],
+        )
+
+        mock_warning.assert_any_call(
+            "Skipping TPU test(s) %s after dynamic slice provisioning: %s.",
+            "tpu-dcn-collectives",
+            "they need two or more idle --nodepools, got 1",
+        )
+        self.assertEqual(
+            self.mock_rm_instance.configure_workspace.call_args[0][1],
+            [{"name": "tpu-info"}],
+        )
+        self.assertEqual(
+            self.mock_rm_instance.execute_experiments.call_args.kwargs[
+                "active_tests"
+            ],
+            ["tpu-info"],
+        )
+        self.mock_rm_instance.update_run_entry.assert_called_once_with(
+            {"tests": [{"name": "tpu-info"}], "active_tier_tests": ["tpu-info"]}
+        )
+
+    def test_run_action_fails_when_no_active_test_is_left(self):
+        with self.assertRaisesRegex(
+            exceptions.ChsValidationError, "tpu-dcn-collectives skipped"
+        ):
+            self._run_action_after_provisioning(
+                [{"name": "tpu-dcn-collectives"}, {"name": "tpu-info"}],
+                idle_pools=["pool1"],
+                active_tests=["tpu-dcn-collectives"],
+            )
+
+        self.mock_rm_instance.configure_workspace.assert_not_called()
+
+    def test_run_action_fails_when_only_a_multi_slice_test_loses_slices(
+        self,
+    ):
+        with self.assertRaisesRegex(
+            exceptions.ChsValidationError, "tpu-dcn-collectives skipped"
+        ):
+            self._run_action_after_provisioning(
+                [{"name": "tpu-dcn-collectives"}], idle_pools=["pool1"]
+            )
+
+        self.mock_rm_instance.configure_workspace.assert_not_called()
+
+    def test_run_action_keeps_multi_slice_tests_when_slices_provision(self):
+        mock_warning = self._run_action_after_provisioning(
+            [{"name": "tpu-info"}, {"name": "tpu-dcn-collectives"}],
+            idle_pools=["pool1", "pool2"],
+        )
+
+        mock_warning.assert_not_called()
+        self.mock_rm_instance.update_run_entry.assert_not_called()
+        self.assertEqual(
+            self.mock_rm_instance.configure_workspace.call_args[0][1],
+            [{"name": "tpu-info"}, {"name": "tpu-dcn-collectives"}],
+        )
 
     def test_analyze_action_turns_on_ramble_debug_only_when_verbose(self):
         """Test _analyze_action passes `chs -v` to RambleManager as debug."""

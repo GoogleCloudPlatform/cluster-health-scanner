@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import dataclasses
 import json
 import logging
 import math
@@ -20,7 +21,7 @@ import os
 import textwrap
 
 from chs.constants import SLURM_RUN_ID_COMMENT_PREFIX
-from chs.exceptions import ChsExecutionException
+from chs.exceptions import ChsExecutionException, ChsSchedulerException
 from chs.testkit import config as chs_config
 from chs.utils.cluster import sanitize_dns_1123
 
@@ -34,6 +35,9 @@ TPU_INVENTORY_KEYS = (
     "tpu_slice_topologies",
     "tpu_dynamic_pools",
     "tpu_single_host_pools",
+    "tpu_static_single_host_pools",
+    "tpu_node_addresses",
+    "tpu_partially_busy_pools",
 )
 INVENTORY_KEYS = ("nodes",) + TPU_INVENTORY_KEYS
 # Schedulers that write the inventory to INVENTORY_FILE, not ramble.yaml.
@@ -392,6 +396,122 @@ def build_slice_contexts(
         contexts.append((slice_experiment_name, context_dict))
 
     return contexts
+
+
+@dataclasses.dataclass(frozen=True)
+class TpuSlice:
+    """A TPU slice of a multi-slice test, with its nodes in worker order."""
+
+    pool: str
+    nodes: tuple[str, ...]
+    is_dynamic: bool = False
+
+
+def list_tpu_slices(variables: dict) -> list[TpuSlice]:
+    """Lists the slices of the targeted node pools that have no busy node.
+
+    Each node of a single-host pool is a slice of its own, and any other pool
+    is one slice.
+    """
+    pool_nodes = variables.get("tpu_slices", {})
+    single_host_pools = set(variables.get("tpu_static_single_host_pools", []))
+    dynamic_pools = set(variables.get("tpu_dynamic_pools", []))
+    busy_pools = set(variables.get("tpu_partially_busy_pools", []))
+
+    slices = []
+    for pool in sorted(set(pool_nodes) - busy_pools):
+        nodes = sorted(pool_nodes[pool])
+        if not nodes:
+            continue
+        if pool in single_host_pools:
+            slices.extend(TpuSlice(pool, (node,)) for node in nodes)
+        else:
+            slices.append(TpuSlice(pool, tuple(nodes), pool in dynamic_pools))
+    return slices
+
+
+def multislice_variables(
+    slices: list[TpuSlice], node_addresses: dict[str, str]
+) -> dict:
+    """Returns the variables that tell each pod its slice, worker and peers.
+
+    Raises:
+      ChsSchedulerException: If the address of a node is unknown.
+    """
+    unknown_nodes = sorted(
+        node
+        for tpu_slice in slices
+        for node in tpu_slice.nodes
+        if node not in node_addresses
+    )
+    if unknown_nodes:
+        raise ChsSchedulerException(
+            "No internal IP address is known for TPU node(s): "
+            f"{', '.join(unknown_nodes)}"
+        )
+    node_roles = ",".join(
+        f"{node}={slice_id}:{worker_id}"
+        for slice_id, tpu_slice in enumerate(slices)
+        for worker_id, node in enumerate(tpu_slice.nodes)
+    )
+    slice_hosts = ";".join(
+        f"{slice_id}="
+        + ",".join(node_addresses[node] for node in tpu_slice.nodes)
+        for slice_id, tpu_slice in enumerate(slices)
+    )
+    slice_pools = ";".join(
+        f"{slice_id}={tpu_slice.pool}"
+        for slice_id, tpu_slice in enumerate(slices)
+    )
+    return {
+        "multislice_node_roles": node_roles,
+        "multislice_slice_hosts": slice_hosts,
+        "multislice_slice_pools": slice_pools,
+        "multislice_coordinator_address": node_addresses[slices[0].nodes[0]],
+        "multislice_num_slices": len(slices),
+    }
+
+
+def build_multislice_contexts(
+    variables: dict,
+    experiment_name: str,
+    extra_context: dict | None = None,
+    benchmark_config: str | None = None,
+    benchmarks_dir: str | None = None,
+) -> list[tuple[str, dict]]:
+    """Builds one context that spans the slices of the idle node pools.
+
+    The node pools must share one topology and add up to two or more slices.
+    """
+    topologies = set(variables.get("tpu_slice_topologies", {}).values())
+    slices = list_tpu_slices(variables)
+    if len(topologies) != 1 or len(slices) < 2:
+        logger.warning(
+            "Skipping %s: it needs two or more TPU slices of one topology, "
+            "got %d of %s.",
+            experiment_name,
+            len(slices),
+            ", ".join(sorted(topologies)) or "no topology",
+        )
+        return []
+
+    # Only top-level keys change here; build_cluster_context() deep-copies.
+    multislice_vars = dict(variables)
+    multislice_vars["tpu_topology"] = topologies.pop()
+    multislice_vars.update(
+        multislice_variables(slices, variables.get("tpu_node_addresses", {}))
+    )
+    if any(tpu_slice.is_dynamic for tpu_slice in slices):
+        annotate_slice_topology(multislice_vars)
+
+    context_dict = build_cluster_context(
+        multislice_vars,
+        nodes_list=[node for tpu_slice in slices for node in tpu_slice.nodes],
+        extra_context=extra_context,
+        benchmark_config=benchmark_config,
+        benchmarks_dir=benchmarks_dir,
+    )
+    return [(experiment_name, context_dict)]
 
 
 def annotate_slice_topology(slice_vars: dict) -> None:

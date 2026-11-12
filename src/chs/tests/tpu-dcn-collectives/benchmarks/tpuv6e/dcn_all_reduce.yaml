@@ -1,0 +1,28 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Based on TPUMS configs/v6e/2x2/dcn_all_reduce.yaml at the commit CHS pins,
+# with 20 timed runs instead of 300:
+# https://github.com/AI-Hypercomputer/accelerator-microbenchmarks/blob/0207c5b9bfb1269648646e3e5f018c3af02fac00/configs/v6e/2x2/dcn_all_reduce.yaml
+benchmark:
+  name: dcn_all_reduce
+  xprof_timing: false
+  params:
+    warmup_tries: 20
+    num_runs: 20
+    dtype: bfloat16
+    reduce_op: sum
+  sweep:
+    # 1 and 2 GiB per device; the report uses each host's peak.
+    matrix_dim: [524288, 1048576]

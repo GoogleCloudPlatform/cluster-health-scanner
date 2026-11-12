@@ -173,6 +173,38 @@ class Metrics:
                 self._thresholds[key][threshold.strip()] = None
                 if spec := _spec(row):
                     self._specs[key][spec] = None
+        validated = set(self._rows)
+        for r in boh.test_results:
+            key = (pm.resolve_test_name(r.test_name), r.test_level)
+            if key not in validated:
+                self._add_report_metric_rows(key, r)
+
+    def _add_report_metric_rows(self, key: TestKey, result: pb.TestResult):
+        """Adds rows of the plugin's report metric, for a test without
+        thresholds."""
+        plugin = self._pm.get_plugin(key[0])
+        metric = plugin.get_report_metric() if plugin else None
+        if not metric:
+            return
+        targets = list(hosts_of(result))
+        for m in result.metrics:
+            if m.key != metric or m.value.WhichOneof("kind") != "number_value":
+                continue
+            value = m.value.number_value
+            self._rows[key][frozenset(targets)].append(
+                ValidationRowData(
+                    target=", ".join(targets),
+                    target_nodes=targets,
+                    metric=metric,
+                    value=value,
+                    formatted_value=_fmt(value),
+                    unit=m.unit,
+                    threshold="",
+                    # Same wording as the HTML report; a healthy outcome.
+                    status=_Outcome.NO_THRESHOLD.value,
+                    status_style="dim",
+                )
+            )
 
     def _result_rows(self, key, test) -> list[ValidationRowData]:
         return self._rows[key].get(frozenset(hosts_of(test.result)), [])

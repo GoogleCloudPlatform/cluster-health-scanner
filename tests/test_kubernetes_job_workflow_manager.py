@@ -867,6 +867,22 @@ class KubernetesJobTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "GPU count must be positive"):
             _workflow_manager(var_map)._job_vars()
 
+    def test_host_network_pods_resolve_cluster_dns(self):
+        var_map = {**_JOB_VARS_INPUTS, "host_network": "true"}
+
+        _, docs = self._render("job_standard.yaml.tpl", var_map)
+
+        pod_spec = docs[0]["spec"]["template"]["spec"]
+        self.assertIs(pod_spec["hostNetwork"], True)
+        self.assertEqual(pod_spec["dnsPolicy"], "ClusterFirstWithHostNet")
+
+    def test_pods_use_their_own_network_by_default(self):
+        _, docs = self._render("job_standard.yaml.tpl", dict(_JOB_VARS_INPUTS))
+
+        pod_spec = docs[0]["spec"]["template"]["spec"]
+        self.assertNotIn("hostNetwork", pod_spec)
+        self.assertNotIn("dnsPolicy", pod_spec)
+
 
 if __name__ == "__main__":
     unittest.main()

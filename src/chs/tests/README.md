@@ -15,6 +15,7 @@ CHS organizes diagnostics into **suites** (predefined testing bundles, `--suite 
 | [`tpu-compute-stress`](tpu-compute-stress) | Maximizes the TPU's core math engines with intense, sustained matrix multiplications to verify system-level computational stability and expose any silent data corruption. | `standard` |
 | [`tpu-hbm-stress`](tpu-hbm-stress) | Checks the bottlenecks of the High Bandwidth Memory (HBM) using rapid integer operations to strictly measure maximum memory bandwidth and validate data integrity. | `standard` |
 | [`tpu-network-stress`](tpu-network-stress) | Continuously swaps massive random payloads across the TPU high-speed interconnect (ICI) links to measure peak sustained network bandwidth and validate health against bit-flips. | `standard` |
+| [`tpu-dcn-collectives`](tpu-dcn-collectives) | Times collectives between TPU slices over the data center network (DCN) to measure per-host DCN bandwidth. GKE only. All `--nodepools` must share one topology; pools with a busy node are skipped, and two or more fully idle pools must remain. | None (use `--tests`) |
 
 ## GPU tests
 

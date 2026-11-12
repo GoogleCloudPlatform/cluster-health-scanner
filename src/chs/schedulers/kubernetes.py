@@ -1099,6 +1099,28 @@ class KubernetesScheduler(BaseScheduler):
 
         return dict(slices)
 
+    def _internal_ips_by_node(self, node_names: list[str]) -> dict[str, str]:
+        """Maps each node to its first InternalIP.
+
+        Nodes without an InternalIP are logged and left out.
+        """
+        # TODO: On dual-NIC nodes, check that the first InternalIP is the
+        # address MegaScale should use.
+        addresses = {}
+        for node in self._get_node_objects(node_names):
+            for address in node.get("status", {}).get("addresses", []):
+                if address.get("type") == "InternalIP":
+                    addresses[node["metadata"]["name"]] = address["address"]
+                    break
+        missing = [node for node in node_names if node not in addresses]
+        if missing:
+            logger.warning(
+                "No InternalIP is known for TPU node(s) %s.",
+                format_names(missing),
+            )
+        logger.debug("InternalIP of each TPU node: %s", addresses)
+        return addresses
+
     def _discover_networks(self) -> tuple[list[str], list[str]]:
         """Discovers all network names and groups them by type."""
         try:
@@ -1889,6 +1911,19 @@ class KubernetesScheduler(BaseScheduler):
                 versions.add(version.removeprefix("v"))
         return ", ".join(sorted(versions, key=lambda v: (_gke_version(v), v)))
 
+    def get_tpu_nodepool_topologies(self) -> dict[str, str]:
+        """Returns the slice topology of each targeted TPU node pool."""
+        return dict(self._get_tpu_slices().pool_to_topology)
+
+    def get_idle_tpu_nodepools(self, nodes: list[str]) -> set[str]:
+        """Returns the TPU node pools of the nodes.
+
+        Node pools with a busy node are left out.
+        """
+        node_to_pool = self._get_tpu_slices().node_to_pool
+        pools = {node_to_pool[node] for node in nodes if node in node_to_pool}
+        return pools - set(self.partially_busy_slices)
+
     def get_topology(self) -> dict[str, dict[str, list[str]]]:
         """Discovers network topology from the labels of the node objects."""
         nodes = self.get_nodes_under_test()
@@ -2123,6 +2158,15 @@ class KubernetesScheduler(BaseScheduler):
             ]
             variables["tpu_dynamic_pools"] = dynamic_pools
             variables["tpu_single_host_pools"] = single_host_pools
+            variables["tpu_static_single_host_pools"] = [
+                pool
+                for pool in tpu_slices
+                if pool in slice_data.single_host_pools
+            ]
+            variables["tpu_node_addresses"] = self._internal_ips_by_node(nodes)
+            variables["tpu_partially_busy_pools"] = sorted(
+                self.partially_busy_slices
+            )
 
         logger.debug("Configuration: %r", config)
 

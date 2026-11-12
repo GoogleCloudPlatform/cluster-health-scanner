@@ -369,7 +369,9 @@ def aggregate_boh_summary(
         if group_has_no_thresholds:
             failed_to_execute = 0
             for r in results:
-                if len(r.metrics) == 0:
+                # Error events are not results: a host that only logged
+                # errors did not execute the test.
+                if all(report_data.is_event_metric(m) for m in r.metrics):
                     cnt = (
                         1
                         if is_grouped_entity

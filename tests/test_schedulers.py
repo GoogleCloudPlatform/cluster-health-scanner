@@ -2237,6 +2237,118 @@ class TestKubernetesScheduler(unittest.TestCase):
         self.assertEqual(variables["tpu_dynamic_pools"], [])
         self.assertEqual(variables["tpu_single_host_pools"], ["dynpool"])
 
+    @mock.patch(
+        "chs.schedulers.kubernetes.KubernetesScheduler.get_topology",
+        return_value={},
+    )
+    @mock.patch(
+        "chs.schedulers.kubernetes.KubernetesScheduler.get_nodes_under_test",
+        return_value=["a1", "b1"],
+    )
+    def test_write_ramble_config_emits_the_multi_slice_inventory(
+        self, mock_nodes, mock_topology, mock_logger
+    ):
+        for name, pool, address in (
+            ("a1", "pool-a", "10.0.0.1"),
+            ("b1", "pool-b", "10.0.0.2"),
+        ):
+            node = _tpu_node(name, pool)
+            node["status"]["addresses"] = [
+                {"type": "Hostname", "address": name},
+                {"type": "InternalIP", "address": address},
+            ]
+            self.kube.add_object("", "nodes", node)
+        scheduler = KubernetesScheduler(nodepools="pool-a,pool-b")
+        scheduler._tpu_slice_data = TpuSliceData(
+            pools={"pool-a": ["a1"], "pool-b": ["b1"]},
+            node_to_pool={"a1": "pool-a", "b1": "pool-b"},
+            pool_to_topology={"pool-a": "2x2x1", "pool-b": "2x2x1"},
+            single_host_pools={"pool-a", "pool-b"},
+        )
+        scheduler.partially_busy_slices = {"pool-b": ["b2"]}
+        workspace_config_dir = os.path.join(self.tmp_dir, "configs")
+        os.makedirs(workspace_config_dir)
+
+        scheduler.write_ramble_config(
+            workspace_config_dir,
+            [{"name": "tpu-dcn-collectives"}],
+            "tpu7x-standard-4t",
+            run_id="run-a",
+        )
+
+        with open(os.path.join(workspace_config_dir, "ramble.yaml")) as f:
+            ramble_vars = yaml.safe_load(f)["ramble"]["variables"]
+        for key in TPU_INVENTORY_KEYS:
+            self.assertNotIn(key, ramble_vars)
+        variables = load_inventory(self.tmp_dir, "kubernetes")
+        self.assertEqual(
+            variables["tpu_static_single_host_pools"], ["pool-a", "pool-b"]
+        )
+        self.assertEqual(
+            variables["tpu_node_addresses"],
+            {"a1": "10.0.0.1", "b1": "10.0.0.2"},
+        )
+        self.assertEqual(variables["tpu_partially_busy_pools"], ["pool-b"])
+
+    def test_a_node_without_an_internal_ip_is_logged_and_left_out(
+        self, mock_logger
+    ):
+        for name, addresses in (
+            ("a1", [{"type": "InternalIP", "address": "10.0.0.1"}]),
+            ("a2", [{"type": "Hostname", "address": "a2"}]),
+        ):
+            node = _tpu_node(name, "pool-a")
+            node["status"]["addresses"] = addresses
+            self.kube.add_object("", "nodes", node)
+        scheduler = KubernetesScheduler(nodepools="pool-a")
+
+        addresses = scheduler._internal_ips_by_node(["a1", "a2"])
+
+        self.assertEqual(addresses, {"a1": "10.0.0.1"})
+        mock_logger.warning.assert_any_call(
+            "No InternalIP is known for TPU node(s) %s.", "a2"
+        )
+
+    def test_get_idle_tpu_nodepools_leaves_out_partially_busy_pools(
+        self, mock_logger
+    ):
+        scheduler = KubernetesScheduler(nodepools="pool-a,pool-b,pool-c")
+        scheduler._tpu_slice_data = TpuSliceData(
+            pools={"pool-a": ["a1"], "pool-b": ["b1", "b2"], "pool-c": ["c1"]},
+            node_to_pool={
+                "a1": "pool-a",
+                "b1": "pool-b",
+                "b2": "pool-b",
+                "c1": "pool-c",
+            },
+        )
+        scheduler.partially_busy_slices = {"pool-b": ["b2"]}
+
+        self.assertEqual(
+            scheduler.get_idle_tpu_nodepools(["a1", "b1"]), {"pool-a"}
+        )
+
+    def test_get_tpu_nodepool_topologies_maps_each_pool_to_its_slice_shape(
+        self, mock_logger
+    ):
+        static_node = _tpu_node("s1", "staticpool")
+        static_node["metadata"]["labels"][
+            "cloud.google.com/gke-tpu-topology"
+        ] = "2x2x1"
+        self.kube.add_object("", "nodes", static_node)
+        self.kube.add_object(
+            "", "nodes", _dynamic_tpu_node("d1", None, pool_state="HEALTHY")
+        )
+        scheduler = KubernetesScheduler(nodepools="staticpool,dynpool")
+
+        self.assertEqual(
+            scheduler.get_tpu_nodepool_topologies(),
+            {
+                "staticpool": "2x2x1",
+                "dynpool": SUPPORTED_DYNAMIC_SLICE_TOPOLOGY,
+            },
+        )
+
     def test_is_own_slice_finds_only_slices_of_this_run(self, mock_logger):
         for pool, run_id in (("mine", "run-a"), ("theirs", "run-b")):
             self.kube.add_object(

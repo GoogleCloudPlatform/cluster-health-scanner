@@ -21,6 +21,7 @@ spec:
     spec:
       restartPolicy: Never
       subdomain: {worker_service_name}
+{host_network_section}
       terminationGracePeriodSeconds: 5
 {node_selector_section}
 {affinity_section}

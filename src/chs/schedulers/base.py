@@ -300,6 +300,17 @@ class BaseScheduler(abc.ABC):
     def get_tpu_slice_summary(self, nodes: list[str]) -> TpuSliceSummary | None:
         return None
 
+    def get_tpu_nodepool_topologies(self) -> dict[str, str]:
+        """Returns the slice topology of each targeted TPU node pool."""
+        return {}
+
+    def get_idle_tpu_nodepools(self, nodes: list[str]) -> set[str]:
+        """Returns the TPU node pools of the nodes.
+
+        Node pools with a busy node are left out.
+        """
+        return set()
+
     @abc.abstractmethod
     def write_ramble_config(
         self,

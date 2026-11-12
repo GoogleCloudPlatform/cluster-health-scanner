@@ -32,7 +32,7 @@ from chs.pdf_generator import metrics
 from chs.pdf_generator import model
 from chs.pdf_generator.labels import TestKey
 from chs.protos import bill_of_health_pb2 as pb
-from chs.testkit import requires_whole_slice
+from chs.testkit import requires_multiple_nodepools, requires_whole_slice
 
 _HOST_STATUS = {
     report_data.NodeStatus.HEALTHY: metrics.HEALTHY,
@@ -377,6 +377,8 @@ class _Builder:
     def _test_row(self, key: TestKey) -> model.TestRow:
         if key in self._pairwise:
             scope = "Host Pair"
+        elif requires_multiple_nodepools(key[0]):
+            scope = "Multi-Slice"
         elif requires_whole_slice(key[0]) or (
             key in self._multi_host and key[0].startswith("tpu")
         ):

@@ -27,7 +27,7 @@ from unittest import mock
 
 import yaml
 
-from chs.exceptions import ChsExecutionException
+from chs.exceptions import ChsExecutionException, ChsSchedulerException
 from chs.testkit import config as chs_config
 from chs.testkit import context as ctx
 
@@ -647,6 +647,170 @@ class InventoryDietTest(StubbedConfigTestCase):
         for scheduler in ("slurm", "standalone"):
             self.assertEqual(ctx.load_inventory(missing, scheduler), {})
             self.assertEqual(ctx.load_inventory(None, scheduler), {})
+
+
+class MultiSliceContextTest(StubbedConfigTestCase):
+    NODE_ADDRESSES = {
+        "a-1": "10.0.0.1",
+        "a-2": "10.0.0.2",
+        "b-1": "10.0.1.1",
+        "b-2": "10.0.1.2",
+    }
+
+    def build(self, **overrides):
+        values = variables(tpu_node_addresses=self.NODE_ADDRESSES)
+        values.update(overrides)
+        return ctx.build_multislice_contexts(values, "exp")
+
+    def test_each_node_of_a_single_host_pool_is_a_slice(self):
+        contexts = self.build(
+            tpu_slices={"pool-a": ["a-1"], "pool-b": ["b-1", "b-2"]},
+            tpu_slice_topologies={"pool-a": "2x2", "pool-b": "2x2"},
+            tpu_static_single_host_pools=["pool-a", "pool-b"],
+        )
+
+        self.assertEqual([name for name, _ in contexts], ["exp"])
+        group = contexts[0][1]["variables"]
+        self.assertEqual(group["tpu_topology"], "2x2")
+        self.assertEqual(group["n_nodes"], 3)
+        self.assertEqual(group["multislice_num_slices"], 3)
+        self.assertEqual(
+            group["multislice_node_roles"], "a-1=0:0,b-1=1:0,b-2=2:0"
+        )
+        self.assertEqual(
+            group["multislice_slice_hosts"],
+            "0=10.0.0.1;1=10.0.1.1;2=10.0.1.2",
+        )
+        self.assertEqual(
+            group["multislice_slice_pools"], "0=pool-a;1=pool-b;2=pool-b"
+        )
+        self.assertEqual(group["multislice_coordinator_address"], "10.0.0.1")
+
+    def test_a_multi_host_pool_is_one_slice_in_worker_order(self):
+        contexts = self.build(
+            tpu_slices={"pool-b": ["b-2", "b-1"], "pool-a": ["a-2", "a-1"]},
+            tpu_slice_topologies={"pool-a": "2x4", "pool-b": "2x4"},
+        )
+
+        group = contexts[0][1]["variables"]
+        self.assertEqual(group["multislice_num_slices"], 2)
+        self.assertEqual(
+            group["multislice_node_roles"], "a-1=0:0,a-2=0:1,b-1=1:0,b-2=1:1"
+        )
+        self.assertEqual(
+            group["multislice_slice_hosts"],
+            "0=10.0.0.1,10.0.0.2;1=10.0.1.1,10.0.1.2",
+        )
+        self.assertEqual(group["multislice_slice_pools"], "0=pool-a;1=pool-b")
+
+    def test_partially_busy_pools_are_left_out(self):
+        contexts = self.build(
+            tpu_slices={
+                "pool-a": ["a-1", "a-2"],
+                "pool-b": ["b-1", "b-2"],
+                "pool-c": ["c-1"],
+            },
+            tpu_slice_topologies={
+                "pool-a": "2x4",
+                "pool-b": "2x4",
+                "pool-c": "2x4",
+            },
+            tpu_partially_busy_pools=["pool-c"],
+        )
+
+        group = contexts[0][1]["variables"]
+        self.assertEqual(group["multislice_slice_pools"], "0=pool-a;1=pool-b")
+        self.assertNotIn("c-1", group["multislice_node_roles"])
+        self.assertNotIn("c-1", group["affinity_yaml"])
+
+    def test_one_idle_pool_beside_a_busy_one_is_skipped(self):
+        with mock.patch.object(ctx.logger, "warning") as warning:
+            contexts = self.build(
+                tpu_slices={"pool-a": ["a-1", "a-2"], "pool-b": ["b-1"]},
+                tpu_slice_topologies={"pool-a": "2x4", "pool-b": "2x4"},
+                tpu_partially_busy_pools=["pool-b"],
+            )
+
+        self.assertEqual(contexts, [])
+        warning.assert_called_once()
+
+    def test_pools_of_different_topologies_are_skipped(self):
+        with mock.patch.object(ctx.logger, "warning") as warning:
+            contexts = self.build(
+                tpu_slices={"pool-a": ["a-1", "a-2"], "pool-b": ["b-1"]},
+                tpu_slice_topologies={"pool-a": "2x2x1", "pool-b": "2x2x2"},
+                tpu_static_single_host_pools=["pool-a"],
+            )
+
+        self.assertEqual(contexts, [])
+        warning.assert_called_once()
+
+    def test_a_single_slice_is_skipped(self):
+        with mock.patch.object(ctx.logger, "warning") as warning:
+            contexts = self.build(
+                tpu_slices={"pool-b": ["b-1", "b-2"]},
+                tpu_slice_topologies={"pool-b": "2x2x2"},
+            )
+
+        self.assertEqual(contexts, [])
+        warning.assert_called_once()
+
+    def test_a_dynamic_slice_gets_its_topology_and_pods_stay_pinned(self):
+        contexts = self.build(
+            tpu_slices={"static": ["a-1"], "dynamic": ["b-1"]},
+            tpu_slice_topologies={"static": "4x4x4", "dynamic": "4x4x4"},
+            tpu_dynamic_pools=["dynamic"],
+        )
+
+        group = contexts[0][1]["variables"]
+        self.assertIn(
+            'cloud.google.com/gke-tpu-slice-topology: "4x4x4"',
+            group["pod_annotations_yaml"],
+        )
+        self.assertIn("a-1", group["affinity_yaml"])
+        self.assertIn("b-1", group["affinity_yaml"])
+
+    def test_a_node_without_an_address_is_refused(self):
+        with self.assertRaisesRegex(ChsSchedulerException, "c-1"):
+            self.build(
+                tpu_slices={"pool-a": ["a-1"], "pool-c": ["c-1"]},
+                tpu_slice_topologies={"pool-a": "2x2", "pool-c": "2x2"},
+                tpu_static_single_host_pools=["pool-a", "pool-c"],
+            )
+
+    def test_a_pool_without_nodes_is_not_a_slice(self):
+        contexts = self.build(
+            tpu_slices={"pool-0": [], "pool-a": ["a-1"], "pool-b": ["b-1"]},
+            tpu_slice_topologies={
+                "pool-0": "2x4",
+                "pool-a": "2x4",
+                "pool-b": "2x4",
+            },
+        )
+
+        group = contexts[0][1]["variables"]
+        self.assertEqual(group["multislice_num_slices"], 2)
+        self.assertEqual(group["multislice_slice_pools"], "0=pool-a;1=pool-b")
+        self.assertEqual(group["multislice_coordinator_address"], "10.0.0.1")
+
+    def test_the_group_carries_none_of_the_cluster_wide_inventory(self):
+        contexts = self.build(
+            tpu_slices={"pool-a": ["a-1", "a-2"], "pool-b": ["b-1", "b-2"]},
+            tpu_slice_topologies={"pool-a": "2x4", "pool-b": "2x4"},
+            tpu_static_single_host_pools=[],
+            tpu_partially_busy_pools=[],
+        )
+
+        group = contexts[0][1]["variables"]
+        self.assertEqual(group["nodes"], ["a-1", "a-2", "b-1", "b-2"])
+        for key in (
+            "tpu_slices",
+            "tpu_slice_topologies",
+            "tpu_static_single_host_pools",
+            "tpu_node_addresses",
+            "tpu_partially_busy_pools",
+        ):
+            self.assertNotIn(key, group)
 
 
 class BenchmarkConfigTest(unittest.TestCase):
