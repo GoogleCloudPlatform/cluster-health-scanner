@@ -15,6 +15,7 @@
 
 schedulers:
 - kubernetes
+- slurm
 variables:
   cpu_affinity: 0-51:0-51:0-51:0-51:52-103:52-103:52-103:52-103
   gpus_per_node: 8
