@@ -41,7 +41,7 @@ TPU_INVENTORY_KEYS = (
 )
 INVENTORY_KEYS = ("nodes",) + TPU_INVENTORY_KEYS
 # Schedulers that write the inventory to INVENTORY_FILE, not ramble.yaml.
-INVENTORY_SCHEDULERS = ("kubernetes",)
+INVENTORY_SCHEDULERS = ("kubernetes", "slurm")
 
 
 def write_inventory(config_dir: str, inventory: dict) -> None:

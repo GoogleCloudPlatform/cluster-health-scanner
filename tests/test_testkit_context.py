@@ -28,6 +28,7 @@ from unittest import mock
 import yaml
 
 from chs.exceptions import ChsExecutionException, ChsSchedulerException
+from chs.schedulers.slurm import SlurmScheduler
 from chs.testkit import config as chs_config
 from chs.testkit import context as ctx
 
@@ -635,18 +636,49 @@ class InventoryDietTest(StubbedConfigTestCase):
 
         self.assertEqual(ctx.load_inventory(root, "kubernetes"), inventory)
 
-    def test_kubernetes_without_inventory_fails_loudly(self):
+    def test_kubernetes_and_slurm_without_inventory_fail_loudly(self):
         """An empty experiment set must not pass for a successful run."""
         missing = tempfile.gettempdir() + "/none"
-        for root in (missing, None):
-            with self.assertRaises(ChsExecutionException):
-                ctx.load_inventory(root, "kubernetes")
+        for scheduler in ("kubernetes", "slurm"):
+            for root in (missing, None):
+                with self.assertRaises(ChsExecutionException):
+                    ctx.load_inventory(root, scheduler)
 
-    def test_schedulers_keeping_nodes_in_ramble_yaml_need_no_inventory(self):
+    def test_standalone_needs_no_inventory(self):
         missing = tempfile.gettempdir() + "/none"
-        for scheduler in ("slurm", "standalone"):
-            self.assertEqual(ctx.load_inventory(missing, scheduler), {})
-            self.assertEqual(ctx.load_inventory(None, scheduler), {})
+        self.assertEqual(ctx.load_inventory(missing, "standalone"), {})
+        self.assertEqual(ctx.load_inventory(None, "standalone"), {})
+
+    def test_slurm_write_ramble_config_uses_inventory_file(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        config_dir = os.path.join(root, "configs")
+        os.makedirs(config_dir)
+        nodes = ["node-1", "node-2"]
+        scheduler = SlurmScheduler(nodes=",".join(nodes))
+        with (
+            mock.patch.object(
+                scheduler, "get_nodes_under_test", return_value=list(nodes)
+            ),
+            mock.patch.object(scheduler, "_ensure_enroot_directories"),
+            mock.patch.object(scheduler, "get_topology", return_value={}),
+            mock.patch.object(
+                scheduler,
+                "_discover_network_interfaces",
+                return_value=["enp0s1"],
+            ),
+        ):
+            scheduler.write_ramble_config(
+                config_dir,
+                [{"name": "nccl-cluster"}],
+                "a3-ultragpu-8g",
+                deadline=3600,
+                run_id="inventory-test",
+            )
+        with open(os.path.join(config_dir, "ramble.yaml")) as f:
+            variables = yaml.safe_load(f)["ramble"]["variables"]
+        self.assertEqual(variables["nodes"], [])
+        self.assertEqual(ctx.load_inventory(root, "slurm"), {"nodes": nodes})
 
 
 class MultiSliceContextTest(StubbedConfigTestCase):

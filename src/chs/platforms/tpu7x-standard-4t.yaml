@@ -36,3 +36,6 @@ kubernetes:
       - key: "google.com/tpu"
         operator: "Exists"
         effect: "NoSchedule"
+slurm:
+  variables:
+    tpu_gres_type: tpu7x

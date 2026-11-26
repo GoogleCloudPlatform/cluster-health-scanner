@@ -36,6 +36,7 @@ import click
 
 from chs import exceptions as ex
 from chs.constants import SLURM_CMD_TIMEOUT_SEC, SLURM_RUN_ID_COMMENT_PREFIX
+from chs.testkit import context as testkit_context
 
 _MAX_CONCURRENT_API_REQUESTS = 10
 _MAX_CONCURRENT_HOSTLIST_EXPANSIONS = 10
@@ -459,7 +460,7 @@ class SlurmScheduler(BaseScheduler):
         images_dir_value = images_dir or "{workload_input_dir}"
 
         variables = config["ramble"]["variables"]
-        variables["nodes"] = nodes or []
+        variables["nodes"] = []
         variables["machine_type"] = machine_type
         variables["tests"] = tests or []
         variables["container_dir"] = images_dir_value
@@ -477,6 +478,10 @@ class SlurmScheduler(BaseScheduler):
         logger.debug("Configuration: %r", config)
 
         self._write_topology_json(workspace_config_dir)
+
+        testkit_context.write_inventory(
+            workspace_config_dir, {"nodes": nodes or []}
+        )
 
         with open(os.path.join(workspace_config_dir, "ramble.yaml"), "w") as f:
             yaml.dump(config, f, default_flow_style=False, sort_keys=False)
