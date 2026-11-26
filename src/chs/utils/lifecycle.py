@@ -76,6 +76,7 @@ class ReasonCode(StrEnum):
     NOT_SCHEDULED = "NOT_SCHEDULED"
     NODE_BUSY = "NODE_BUSY"
     STATUS_UNAVAILABLE = "STATUS_UNAVAILABLE"
+    SLICE_LOST = "SLICE_LOST"
 
 
 @dataclass(frozen=True)
@@ -100,6 +101,7 @@ _REASON_LABELS = {
     ReasonCode.NOT_SCHEDULED: "Not scheduled",
     ReasonCode.NODE_BUSY: "Node busy",
     ReasonCode.STATUS_UNAVAILABLE: "Status unavailable",
+    ReasonCode.SLICE_LOST: "TPU slice lost",
 }
 
 

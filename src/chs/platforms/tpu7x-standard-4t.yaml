@@ -21,6 +21,7 @@ variables:
   processes_per_node: 1
   tpu_chips_per_node: 4
   tpu_dimensions: 3
+  cores_per_chip: 2
 kubernetes:
   variables:
     container_resources_yaml: |
@@ -28,7 +29,6 @@ kubernetes:
         google.com/tpu: {tpu_chips_per_node}
     container_security_context_yaml: |
       privileged: true
-    cores_per_chip: 2
     node_selector_yaml: |
       node.kubernetes.io/instance-type: tpu7x-standard-4t
       cloud.google.com/gke-tpu-accelerator: tpu7x

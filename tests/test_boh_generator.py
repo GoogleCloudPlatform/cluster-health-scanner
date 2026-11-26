@@ -394,31 +394,74 @@ class TestBOHGenerator(unittest.TestCase):
             metadata.fields["log_file"].string_value, "/path/to/log"
         )
 
-    def test_generate_targets(self):
-        """Test extraction of target resource IDs (nodes)."""
-        data = {
-            "experiments": [
-                {"name": "single_node", "RAMBLE_VARIABLES": {"node": "node1"}},
-                {
-                    "name": "multi_node",
-                    "RAMBLE_RAW_VARIABLES": {"nodes": ["node1", "node2"]},
-                },
-            ]
+    @mock.patch("chs.boh_generator.ChsAppData")
+    def test_generate_targets(self, mock_app_data_cls):
+        mock_app_data_cls.return_value.get_run.return_value = {
+            "node_to_instance_id": {"node1": "111"},
+            "node_to_physical_host": {"node1": "/c/r/h1"},
         }
-        self._write_json(data)
+        self._write_json(
+            {
+                "experiments": [
+                    {"RAMBLE_VARIABLES": {"node": "node1"}},
+                    {"RAMBLE_RAW_VARIABLES": {"nodes": ["node1", "node2"]}},
+                    {"RAMBLE_VARIABLES": {"node": "node2"}},
+                ]
+            }
+        )
+        report = BOHGenerator(self.test_json_path).generate()
+        single, multi, missing = report.test_results
+        self.assertEqual(single.target_resources[0], multi.target_resources[0])
+        self.assertEqual(
+            [(t.node_name, t.instance_id) for t in multi.target_resources],
+            [("node1", "111"), ("node2", "")],
+        )
+        for result in (single, multi):
+            self.assertEqual(
+                dict(result.metadata["physical_hosts"]), {"node1": "/c/r/h1"}
+            )
+        self.assertNotIn("physical_hosts", missing.metadata.fields)
 
-        generator = BOHGenerator(self.test_json_path)
-        report = generator.generate()
+    @mock.patch("chs.boh_generator.ChsAppData")
+    def test_generate_includes_unscheduled_reason_code(self, mock_app_data_cls):
+        run = {
+            "job_entries": {
+                "302:info-3": {
+                    "experiment_dir": "/ws/exp/tpu-info-3",
+                    "status": "DEADLINE",
+                    "reason_code": "NOT_SCHEDULED",
+                },
+            },
+        }
+        mock_app_data_cls.return_value.get_run.return_value = run
+        self._write_json({"experiments": [{"experiment_name": "tpu-info-3"}]})
+        report = BOHGenerator(self.test_json_path).generate()
+        unscheduled = report.test_results[0]
+        self.assertEqual(unscheduled.result_status, pb.RESULT_STATUS_DEADLINE)
+        self.assertEqual(unscheduled.metadata["reason_code"], "NOT_SCHEDULED")
 
-        tr1 = report.test_results[0].target_resources[0]
-        self.assertEqual(tr1.node_name, "node1")
-        self.assertEqual(tr1.instance_id, "")
+    def test_split_test_result_per_node_narrows_physical_hosts(self):
+        gen = BOHGenerator(self.test_json_path)
+        tr = pb.TestResult(test_name="tpu-info")
+        tr.target_resources.add(node_name="node1", instance_id="111")
+        tr.target_resources.add(node_name="node2", instance_id="222")
+        tr.target_resources.add(node_name="node3", instance_id="333")
+        tr.metadata.fields["physical_hosts"].struct_value.update(
+            {"node1": "/b/sb/h1", "node2": "/b/sb/h2"}
+        )
 
-        trs2 = report.test_results[1].target_resources
-        self.assertEqual(trs2[0].node_name, "node1")
-        self.assertEqual(trs2[0].instance_id, "")
-        self.assertEqual(trs2[1].node_name, "node2")
-        self.assertEqual(trs2[1].instance_id, "")
+        split = gen._split_test_result_per_node(tr)
+
+        self.assertEqual(len(split), 3)
+        self.assertEqual(
+            dict(split[0].metadata.fields["physical_hosts"].struct_value),
+            {"node1": "/b/sb/h1"},
+        )
+        self.assertEqual(
+            dict(split[1].metadata.fields["physical_hosts"].struct_value),
+            {"node2": "/b/sb/h2"},
+        )
+        self.assertNotIn("physical_hosts", split[2].metadata.fields)
 
     def test_split_test_result_per_node_preserves_null_context(self):
         """Test per-node splitting retains metrics with 'null' context."""

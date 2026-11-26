@@ -55,6 +55,7 @@ class BaseScheduler(abc.ABC):
         ] = {}  # Store node -> GCE instance_id
         self._instances_info: dict[str, dict[str, Any]] | None = None
         self.node_to_zone: dict[str, str] = {}  # Store node -> GCE zone
+        self.node_to_physical_host: dict[str, str] = {}
         self.project_id: str | None = None  # Set by detect_nodes_hardware
         self.partially_busy_slices: dict[str, list[str]] = {}
         self.require_whole_slices: bool = False
@@ -94,11 +95,7 @@ class BaseScheduler(abc.ABC):
             return {}
 
     def detect_nodes_hardware(self, nodes: list[str]) -> list[str]:
-        """Detects machine types and maps instance IDs for the given nodes.
-
-        Stores mappings node_to_instance_id and node_to_zone for future use.
-        Returns a list of unique detected machine types (GCE names).
-        """
+        """Detects machine types and records instance metadata per node."""
         if not nodes:
             return []
 
@@ -113,6 +110,8 @@ class BaseScheduler(abc.ABC):
                 self.node_to_instance_id[node] = instance_info["instance_id"]
                 if instance_info.get("zone"):
                     self.node_to_zone[node] = instance_info["zone"]
+                if host := instance_info.get("physical_host"):
+                    self.node_to_physical_host[node] = host
             else:
                 logger.warning(
                     "Could not retrieve GCE metadata for node '%s'. Machine"
@@ -255,6 +254,12 @@ class BaseScheduler(abc.ABC):
         Optional keys: 'gke_version', 'jax_version' and 'libtpu_version'.
         Unknown values are left out.
         """
+        return {}
+
+    def get_run_metadata(
+        self, nodes: list[str], machine_type: str
+    ) -> dict[str, Any]:
+        """Returns run-level metadata to persist before jobs complete."""
         return {}
 
     def write_hardware_inventory(
@@ -445,6 +450,24 @@ class BaseScheduler(abc.ABC):
     def submit_experiments(self, experiment_dirs: list[str]) -> dict[str, str]:
         """Submits experiments without running the Ramble batch scripts."""
         raise NotImplementedError
+
+    def uses_custom_submission(self, workspace_path: str) -> bool:
+        """Whether to submit via submit_experiments instead of Ramble."""
+        return self.submits_directly
+
+    def bind_run_context(
+        self, app_data: Any, workspace_name: str, workspace_path: str
+    ) -> None:
+        """Attaches workspace context for polling and metadata sync."""
+
+    def sync_run_metadata(
+        self, app_data: Any, workspace_name: str, workspace_path: str
+    ) -> None:
+        """Syncs scheduler-captured node metadata before report generation."""
+
+    def manages_startup_timeout(self, job_id: str) -> bool:
+        """Whether poll_jobs enforces startup timeouts for job_id directly."""
+        return False
 
     @abc.abstractmethod
     def fetch_job_log(self, job_id: str, log_path: str) -> None:

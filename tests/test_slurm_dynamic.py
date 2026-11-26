@@ -123,6 +123,7 @@ class PartitionTest(unittest.TestCase):
             ),
         )
         self.assertEqual(found["tpu-dyn"].machine_type, "tpu7x-standard-4t")
+        self.assertEqual(found["tpu-dyn"].boot_budget, 2100)
 
     def test_groups_nodes_by_nodeset(self):
         found = dyn.find_dynamic_partitions(

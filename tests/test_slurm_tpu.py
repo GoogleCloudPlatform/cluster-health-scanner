@@ -15,6 +15,7 @@
 import json
 import logging
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import tempfile
@@ -713,6 +714,27 @@ class SlurmTpuSchedulerTest(unittest.TestCase):
         with open(os.path.join(self.config_dir, "chs_inventory.json")) as f:
             return json.load(f)
 
+    def test_static_slice_lost_before_first_poll_preserves_finished_test(self):
+        scheduler = self.scheduler(fx.FakeTpuSlurm())
+        inventory = self.written_inventory(scheduler)
+        name, spec = next(iter(inventory["tpu_slice_jobs"].items()))
+        slices_dir = Path(self.tmp, "slices")
+        slices_dir.mkdir(parents=True)
+        (slices_dir / f"{name}.started").touch()
+        spec.update(job_id="301", dir=str(slices_dir))
+        testkit_context.write_inventory(self.config_dir, inventory)
+        done = Path(self.tmp, "experiments", "app", "w", "done")
+        done.mkdir(parents=True)
+        (done / ".chs_exit").write_text("1\n")
+        scheduler._run_slurm_cmd.side_effect = [
+            subprocess.CompletedProcess([], 0, "JobState=NODE_FAIL", ""),
+            subprocess.CompletedProcess([], 0, "", ""),
+            subprocess.CompletedProcess([], 0, "301|NODE_FAIL", ""),
+        ]
+        states = scheduler.poll_jobs(["301:app/w/done", "301:app/w/next"])
+        self.assertEqual(states["301:app/w/done"].status, "COMPLETED")
+        self.assertEqual(states["301:app/w/next"].reason, "SLICE_LOST")
+
     def test_cluster_wide_run_skips_and_logging(self):
         scheduler = self.scheduler(fx.FakeTpuSlurm())
         logging.disable(logging.NOTSET)
@@ -976,6 +998,21 @@ class SlurmTpuSchedulerTest(unittest.TestCase):
                 "tpu_slice_topologies": {
                     "tpunodeset-0": "2x2x2",
                     "tpunodeset-1": "2x2x2",
+                },
+                "tpu_slice_jobs": {
+                    f"tpunodeset-{i}": {
+                        "is_dynamic": False,
+                        "job_id": "",
+                        "dir": "",
+                        "partition": "tpu",
+                        "layout": "tpu7x=2x2x2",
+                        "nodes": [
+                            f"tpu7x-tpunodeset-{2 * i}",
+                            f"tpu7x-tpunodeset-{2 * i + 1}",
+                        ],
+                        "boot_budget": 300,
+                    }
+                    for i in range(2)
                 },
             },
         )

@@ -16,10 +16,14 @@
 
 import collections
 import concurrent.futures
+from contextlib import ExitStack
 import functools
 import importlib.resources as pkg_resources
+import json
 import logging
+import math
 import os
+from pathlib import Path
 import re
 import subprocess
 from typing import Any
@@ -29,6 +33,7 @@ import google.auth
 import yaml
 
 from chs import exceptions as ex
+from chs import resources, tpu_runtime_versions
 from chs.constants import (
     SLURM_CMD_TIMEOUT_SEC,
     SLURM_EMPTY_VALUES,
@@ -38,15 +43,19 @@ from chs.resources import is_tpu, normalize_machine_type
 from chs.schedulers import slurm_dynamic, slurm_tpu
 from chs.schedulers.base import BaseScheduler, TpuSliceSummary
 from chs.testkit import context as testkit_context
+from chs.utils import file_utils
 from chs.utils.formatting import (
+    MAX_NAMES_SHOWN,
     format_names,
     format_skip_reasons,
     group_by_reason,
 )
-from chs.utils.lifecycle import JobStatus
+from chs.utils.lifecycle import JobState, JobStatus, ReasonCode
+from chs.utils.topology import load_topology
 
 _MAX_CONCURRENT_API_REQUESTS = 10
 _MAX_CONCURRENT_HOSTLIST_EXPANSIONS = 10
+_SETUP_ALLOWANCE_SEC = 900
 
 _BENIGN_SCANCEL_ERROR = re.compile(
     r"already completing or completed|Invalid job id specified"
@@ -61,6 +70,27 @@ def _parse_slurm_config(output: str) -> dict[str, str]:
         if sep and key.strip():
             config[key.strip()] = value.strip()
     return config
+
+
+def _read_exit_code(exp_dir: str) -> int | None:
+    """Returns the integer exit code in .chs_exit, or None if missing."""
+    if not exp_dir:
+        return None
+    try:
+        raw = Path(exp_dir, ".chs_exit").read_text().strip()
+    except OSError:
+        return None
+    return int(raw) if raw.isdigit() else None
+
+
+def _sbatch_nodes(script: str) -> list[str]:
+    """Returns the node list from an experiment's `#SBATCH -w` header."""
+    try:
+        content = Path(script).read_text()
+    except OSError as e:
+        raise ex.ChsSchedulerException(f"Cannot read {script}: {e}") from e
+    match = re.search(r"^#SBATCH\s+-w\s+(\S+)", content, re.MULTILINE)
+    return [n for n in match.group(1).split(",") if n] if match else []
 
 
 def boolean_representer(dumper, data):
@@ -134,6 +164,43 @@ class SlurmScheduler(BaseScheduler):
         self._tpu_inventory: slurm_tpu.TpuSliceInventory | None = None
         self._dynamic_partitions: dict[str, slurm_dynamic.DynamicPartition] = {}
         self._dynamic_plan: list[slurm_tpu.TpuSlice] = []
+        self.suite_deadline: int | None = None
+        self._boot_tracker: slurm_dynamic.SliceBootTracker | None = None
+        self._app_data: Any = None
+        self._workspace_name: str = ""
+        self._workspace_path: str = ""
+        self._run_id: str = ""
+        self._lost_jobs: dict[str, ReasonCode] = {}
+
+    def bind_run_context(
+        self, app_data: Any, workspace_name: str, workspace_path: str
+    ) -> None:
+        """Attaches run registry and workspace paths for polling."""
+        self._app_data = app_data
+        self._workspace_name = workspace_name
+        self._workspace_path = workspace_path
+
+    def sync_run_metadata(
+        self, app_data: Any, workspace_name: str, workspace_path: str
+    ) -> None:
+        """Syncs node metadata and hardware inventory for slice runs."""
+        self.bind_run_context(app_data, workspace_name, workspace_path)
+        inv = self._load_workspace_tpu_inventory()
+        if not inv.get("tpu_slice_jobs"):
+            return
+        if app_data and workspace_name:
+            run_data = app_data.get_run(workspace_name) or {}
+            for attr in ("node_to_instance_id", "node_to_physical_host"):
+                for node, value in (run_data.get(attr) or {}).items():
+                    getattr(self, attr).setdefault(node, value)
+        self._ingest_slice_node_metadata()
+        inv_nodes = inv.get("nodes") or []
+        if inv_nodes and inv.get("tpu_slices"):
+            self.write_hardware_inventory(self._workspace_path, nodes=inv_nodes)
+
+    def manages_startup_timeout(self, job_id: str) -> bool:
+        """Returns whether poll_jobs enforces startup timeout for job_id."""
+        return ":" in job_id
 
     _boots_dynamic_slices = False
 
@@ -416,6 +483,11 @@ class SlurmScheduler(BaseScheduler):
             )
         return selected
 
+    def _slice_time_limit(self) -> int:
+        """Returns the slice job time limit in minutes."""
+        deadline = self.suite_deadline or resources.DEFAULT_DEADLINE
+        return math.ceil((deadline * 1.1 + _SETUP_ALLOWANCE_SEC) / 60)
+
     def detect_nodes_hardware(self, nodes: list[str]) -> list[str]:
         """Detects machine types; dynamic slices resolve type from GRES."""
         if self._dynamic_partitions and nodes:
@@ -426,8 +498,8 @@ class SlurmScheduler(BaseScheduler):
                         self.project_id = self._resolve_project_id()
                     except ex.ChsSchedulerException as e:
                         logger.debug(
-                            "Could not resolve project ID for dynamic TPU "
-                            "nodes: %s",
+                            "Could not resolve GCP project ID for dynamic "
+                            "TPU run: %s",
                             e,
                         )
                 return [
@@ -460,10 +532,32 @@ class SlurmScheduler(BaseScheduler):
         if self._tpu_inventory is None:
             return {}
         slices = self._complete_slices(nodes)
-        return {
+        dynamic_names = {s.name for s in self._dynamic_plan}
+        slice_jobs: dict[str, dict[str, Any]] = {}
+        for s in slices:
+            part = (
+                self._dynamic_partitions.get(s.partition)
+                if s.name in dynamic_names
+                else None
+            )
+            slice_jobs[s.name] = {
+                "is_dynamic": s.name in dynamic_names,
+                "job_id": "",
+                "dir": "",
+                "partition": s.partition,
+                "layout": s.layout,
+                "nodes": list(s.nodes),
+                "boot_budget": (
+                    part.boot_budget if part else slurm_dynamic.BOOT_MARGIN_SEC
+                ),
+            }
+        result: dict[str, Any] = {
             "tpu_slices": {s.name: list(s.nodes) for s in slices},
             "tpu_slice_topologies": {s.name: s.topology for s in slices},
         }
+        if slice_jobs:
+            result["tpu_slice_jobs"] = slice_jobs
+        return result
 
     def get_tpu_slice_summary(self, nodes: list[str]) -> TpuSliceSummary | None:
         """Counts the complete TPU slices of nodes per topology."""
@@ -477,6 +571,109 @@ class SlurmScheduler(BaseScheduler):
             topologies=dict(sorted(topologies.items())),
             nodepool_count=None,
         )
+
+    def get_run_metadata(
+        self, nodes: list[str], machine_type: str
+    ) -> dict[str, Any]:
+        """Records TPU physical hosts before Slurm releases the VMs."""
+        if not is_tpu(normalize_machine_type(machine_type)):
+            return {}
+        return {"node_to_physical_host": dict(self.node_to_physical_host)}
+
+    def get_cluster_metadata(
+        self, nodes: list[str], machine_type: str
+    ) -> dict[str, str]:
+        """Returns JAX and libtpu versions from the CHS container image."""
+        if not is_tpu(normalize_machine_type(machine_type)):
+            return {}
+        versions = tpu_runtime_versions.load()
+        if versions is None:
+            return {}
+        return {"jax_version": versions.jax, "libtpu_version": versions.libtpu}
+
+    def _load_workspace_tpu_inventory(
+        self, workspace_path: str | None = None
+    ) -> dict[str, Any]:
+        """Loads chs_inventory.json for a workspace, or {} if unavailable."""
+        path = workspace_path or self._workspace_path
+        if not path:
+            return {}
+        try:
+            return testkit_context.load_inventory(path, self.name)
+        except (ex.ChsExecutionException, FileNotFoundError):
+            return {}
+        except ValueError as e:
+            raise ex.ChsSchedulerException(
+                f"Invalid TPU inventory in {path}: {e}"
+            ) from e
+
+    def _resolved_tpu_slices(
+        self, nodes: list[str]
+    ) -> tuple[list[tuple[tuple[str, ...], str]], dict[str, str]]:
+        """Returns complete (slice_nodes, topology) pairs and partitions."""
+        if self._tpu_inventory is not None:
+            return (
+                [(s.nodes, s.topology) for s in self._complete_slices(nodes)],
+                dict(self._tpu_inventory.node_partitions),
+            )
+        inv = self._load_workspace_tpu_inventory()
+        tpu_slices = inv.get("tpu_slices") or {}
+        topologies = inv.get("tpu_slice_topologies") or {}
+        tested = set(nodes)
+        slices = [
+            (tuple(slice_nodes), str(topologies.get(name) or ""))
+            for name, slice_nodes in sorted(tpu_slices.items())
+            if tested.issuperset(slice_nodes)
+        ]
+        node_partitions = {
+            node: str(job["partition"])
+            for name, job in (inv.get("tpu_slice_jobs") or {}).items()
+            if isinstance(job, dict) and job.get("partition")
+            for node in (job.get("nodes") or tpu_slices.get(name) or ())
+        }
+        return slices, node_partitions
+
+    def get_tpu_slices_tested(self, nodes: list[str]) -> list[dict]:
+        """Returns the multi-host TPU slices tested whole."""
+        if not nodes:
+            return []
+        slices, _ = self._resolved_tpu_slices(nodes)
+        return [
+            {"topology": topo or "unknown", "nodes": sorted(slice_nodes)}
+            for slice_nodes, topo in slices
+            if len(slice_nodes) > 1
+        ]
+
+    def get_host_metadata(self, nodes: list[str]) -> dict[str, dict[str, str]]:
+        """Returns partition, TPU topology, and GCE instance ID per node."""
+        if not nodes:
+            return {}
+        slices, node_partitions = self._resolved_tpu_slices(nodes)
+        node_topologies = {
+            node: topo
+            for slice_nodes, topo in slices
+            if topo
+            for node in slice_nodes
+        }
+        if not node_partitions and not node_topologies:
+            return {}
+        metadata_map: dict[str, dict[str, str]] = {}
+        for node in nodes:
+            entry: dict[str, str] = {}
+            if partition := node_partitions.get(node, "").strip():
+                entry["partition"] = partition
+            if topo := node_topologies.get(node, "").strip():
+                entry["tpu_topology"] = topo
+            inst_id = str(self.node_to_instance_id.get(node, "")).strip()
+            if (
+                inst_id
+                and not inst_id.startswith("default-")
+                and inst_id != node
+            ):
+                entry["instance_id"] = inst_id
+            if entry:
+                metadata_map[node] = entry
+        return metadata_map
 
     def get_nodes_under_test(self) -> list[str]:
         """Returns idle nodes not targeted by other CHS runs."""
@@ -549,8 +746,11 @@ class SlurmScheduler(BaseScheduler):
         """Discovers network topology using the GCE API via gcloud.
 
         Returns a dictionary mapping block names to dicts of subblocks to lists
-        of nodes.
+        of nodes. Dynamic TPU slices have no VMs before boot, so they return
+        empty and populate topology.json from compute-node metadata after boot.
         """
+        if self._dynamic_plan:
+            return {}
         nodes = self.get_nodes_under_test()
         if not nodes:
             return {}
@@ -695,6 +895,9 @@ class SlurmScheduler(BaseScheduler):
 
         if deadline is not None:
             variables["deadline"] = deadline
+            self.suite_deadline = deadline
+        if run_id:
+            self._run_id = run_id
 
         variables["chs_run_id"] = run_id
         variables["chs_experimental"] = "true" if experimental else "false"
@@ -704,14 +907,16 @@ class SlurmScheduler(BaseScheduler):
 
         logger.debug("Configuration: %r", config)
 
-        if not self._dynamic_plan:
-            self._write_topology_json(workspace_config_dir)
+        self._write_topology_json(workspace_config_dir)
+        workspace = os.path.dirname(workspace_config_dir)
+        self._workspace_path = workspace or self._workspace_path
+        tpu_vars = self._tpu_inventory_variables(nodes)
 
         testkit_context.write_inventory(
             workspace_config_dir,
             {
                 "nodes": nodes,
-                **self._tpu_inventory_variables(nodes),
+                **tpu_vars,
             },
         )
 
@@ -726,10 +931,582 @@ class SlurmScheduler(BaseScheduler):
             not in self._INTERDOMAIN_RESTRICTED_MACHINE_TYPES
         )
 
+    def uses_custom_submission(self, workspace_path: str) -> bool:
+        """Returns whether the workspace submits experiments via slice jobs."""
+        return bool(
+            self._load_workspace_tpu_inventory(workspace_path).get(
+                "tpu_slice_jobs"
+            )
+        )
+
+    def _group_slice_experiments(
+        self,
+        experiment_dirs: list[str],
+        slice_jobs: dict[str, dict[str, Any]],
+        tpu_slices: dict[str, list[str]],
+    ) -> tuple[
+        dict[str, list[tuple[str, str]]],
+        dict[str, list[tuple[str, str]]],
+    ]:
+        """Validates experiment nodes and groups steps per slice."""
+        node_slices = {
+            node: name for name, nodes in tpu_slices.items() for node in nodes
+        }
+        rows: dict[str, list[tuple[str, str]]] = collections.defaultdict(list)
+        by_slice: dict[str, list[tuple[str, str]]] = collections.defaultdict(
+            list
+        )
+        batch_state: dict[str, tuple[str, int, set[str]]] = {}
+        for experiment_dir in experiment_dirs:
+            script = os.path.join(experiment_dir, "slurm_experiment_sbatch")
+            nodes = _sbatch_nodes(script)
+            app, workload, name = Path(experiment_dir).parts[-3:]
+            slice_name = node_slices.get(nodes[0]) if nodes else None
+            if slice_name not in slice_jobs or any(
+                node_slices.get(node) != slice_name for node in nodes
+            ):
+                node_desc = format_names(nodes, MAX_NAMES_SHOWN) or "?"
+                raise ex.ChsSchedulerException(
+                    f"Experiment {name} runs on {node_desc}, "
+                    "which is in no planned TPU slice."
+                )
+            base_group = f"{app}/{workload}"
+            node_set = set(nodes)
+            prev_base, batch_idx, used_nodes = batch_state.get(
+                slice_name, ("", 0, set())
+            )
+            if prev_base != base_group:
+                batch_idx, used_nodes = 0, set(node_set)
+            elif used_nodes & node_set:
+                batch_idx, used_nodes = batch_idx + 1, set(node_set)
+            else:
+                used_nodes |= node_set
+            batch_state[slice_name] = (base_group, batch_idx, used_nodes)
+            group = f"{base_group}#{batch_idx}" if batch_idx else base_group
+            rows[slice_name].append((group, script))
+            by_slice[slice_name].append(
+                (f"{base_group}/{name}", experiment_dir)
+            )
+        return rows, by_slice
+
+    def _slice_spec(
+        self,
+        name: str,
+        raw_spec: dict[str, Any],
+        tpu_slices: dict[str, list[str]],
+    ) -> slurm_dynamic.SliceBootSpec:
+        """Builds a SliceBootSpec, filling nodes from tpu_slices if absent."""
+        if not raw_spec.get("nodes") and name in tpu_slices:
+            raw_spec = {**raw_spec, "nodes": list(tpu_slices[name])}
+        return slurm_dynamic.SliceBootSpec.from_inventory(name, raw_spec)
+
+    def submit_experiments(self, experiment_dirs: list[str]) -> dict[str, str]:
+        """Writes self-contained slice scripts and submits one job per slice."""
+        if not experiment_dirs:
+            return {}
+        workspace = str(Path(experiment_dirs[0]).parents[3])
+        self._workspace_path = workspace or self._workspace_path
+        config_dir = os.path.join(workspace, "configs")
+        inventory = testkit_context.load_inventory(workspace, self.name)
+        slice_jobs = inventory.get("tpu_slice_jobs", {})
+        tpu_slices = inventory.get("tpu_slices", {})
+        rows, by_slice = self._group_slice_experiments(
+            experiment_dirs, slice_jobs, tpu_slices
+        )
+
+        run_id = self._run_id
+        ramble_path = os.path.join(config_dir, "ramble.yaml")
+        if (not run_id or self.suite_deadline is None) and os.path.exists(
+            ramble_path
+        ):
+            ramble_vars = (
+                (yaml.safe_load(Path(ramble_path).read_text()) or {})
+                .get("ramble", {})
+                .get("variables", {})
+            )
+            run_id = run_id or str(ramble_vars.get("chs_run_id") or "")
+            if (
+                self.suite_deadline is None
+                and ramble_vars.get("deadline") is not None
+            ):
+                self.suite_deadline = int(ramble_vars["deadline"])
+
+        time_limit = self._slice_time_limit()
+        slices_dir = os.path.join(workspace, "slices")
+        nodes_dir = os.path.join(config_dir, "nodes")
+        os.makedirs(slices_dir, exist_ok=True)
+        os.makedirs(nodes_dir, exist_ok=True)
+        commands: dict[str, list[str]] = {}
+        max_budget = 0
+        for slice_name, slice_rows in rows.items():
+            spec = self._slice_spec(
+                slice_name, slice_jobs[slice_name], tpu_slices
+            )
+            slice_script = os.path.join(slices_dir, f"{slice_name}.sh")
+            started_path = os.path.join(slices_dir, f"{slice_name}.started")
+            max_budget = max(max_budget, spec.boot_budget)
+            Path(started_path).unlink(missing_ok=True)
+            for _, exp_dir in by_slice[slice_name]:
+                Path(exp_dir, ".chs_exit").unlink(missing_ok=True)
+            Path(slice_script).write_text(
+                slurm_dynamic.render_slice_script(
+                    slice_rows,
+                    started_marker=started_path,
+                    nodes_dir=nodes_dir,
+                )
+            )
+            os.chmod(slice_script, 0o755)
+            commands[slice_name] = [
+                "sbatch",
+                "--parsable",
+                "--exclusive",
+                *([] if spec.is_dynamic else ["--no-requeue"]),
+                "-p",
+                spec.partition,
+                f"--layout={spec.layout}",
+                "-w",
+                ",".join(spec.nodes),
+                "-J",
+                f"chs-slice-{slice_name}",
+                f"--comment={SLURM_RUN_ID_COMMENT_PREFIX}{run_id}",
+                f"--time={time_limit}",
+                f"--deadline=now+{spec.boot_budget + time_limit * 60}seconds",
+                f"--chdir={slices_dir}",
+                "-o",
+                os.path.join(slices_dir, f"{slice_name}-%j.out"),
+                slice_script,
+            ]
+
+        active_slice_jobs: dict[str, dict[str, Any]] = {}
+        job_to_dir: dict[str, str] = {}
+        submitted: list[str] = []
+        with ExitStack() as rollback:
+            rollback.callback(
+                self._cancel_slice_jobs,
+                submitted,
+                "partial TPU slice submission",
+            )
+            for slice_name, cmd in commands.items():
+                raw_spec = slice_jobs[slice_name]
+                try:
+                    output = self._slurm_stdout(cmd).strip()
+                except (OSError, subprocess.SubprocessError) as e:
+                    raise ex.ChsSchedulerException(
+                        f"Failed to submit TPU slice {slice_name} "
+                        f"({raw_spec.get('layout', '')}): "
+                        f"{ex.format_subprocess_error(e)}"
+                    ) from e
+                job_id = output.partition(";")[0]
+                if not job_id.isdigit():
+                    raise ex.ChsSchedulerException(
+                        f"Unexpected job ID from sbatch for TPU slice "
+                        f"{slice_name}: {output!r}"
+                    )
+                submitted.append(job_id)
+                raw_spec.update(job_id=job_id, dir=slices_dir)
+                active_slice_jobs[slice_name] = raw_spec
+                for exp_key, exp_dir in by_slice[slice_name]:
+                    job_to_dir[f"{job_id}:{exp_key}"] = exp_dir
+
+            for full_id, exp_dir in job_to_dir.items():
+                Path(exp_dir, ".slurm_job").write_text(
+                    f"{full_id.partition(':')[0]}\n"
+                )
+            for name in slice_jobs.keys() - active_slice_jobs.keys():
+                slice_jobs[name].update(job_id="", dir="")
+            testkit_context.write_inventory(config_dir, inventory)
+            rollback.pop_all()
+
+        self._boot_tracker = None
+        partitions = ", ".join(
+            dict.fromkeys(
+                j["partition"]
+                for j in active_slice_jobs.values()
+                if j.get("partition")
+            )
+        )
+        logger.info(
+            "Submitted %d TPU slice job(s)%s (jobs %s); tests begin once "
+            "slices start (up to %d min).",
+            len(submitted),
+            f" on {partitions}" if partitions else "",
+            format_names(submitted, MAX_NAMES_SHOWN),
+            max_budget // 60,
+        )
+        return job_to_dir
+
+    def _cancel_slice_jobs(self, job_ids: list[str], scope: str) -> None:
+        try:
+            self._scancel(job_ids, scope)
+        except ex.ChsCancellationException as e:
+            logger.warning("Could not cancel TPU jobs %s: %s", job_ids, e)
+
+    def poll_jobs(self, job_ids: list[str]) -> dict[str, JobState]:
+        """Returns job states; unstarted or lost slice tests get a reason."""
+        statuses = self.get_job_statuses(job_ids)
+        return {
+            job_id: JobState(status, self._lost_jobs.get(job_id))
+            for job_id, status in statuses.items()
+        }
+
+    def _show_slice_job(self, job_id: str) -> str:
+        """Returns scontrol output for job_id, or '' if aged out."""
+        try:
+            result = self._run_slurm_cmd(["scontrol", "show", "job", job_id])
+        except (OSError, subprocess.SubprocessError) as e:
+            raise ex.ChsSchedulerException(
+                f"Failed to query Slurm job {job_id}: "
+                f"{ex.format_subprocess_error(e)}"
+            ) from e
+        if result.returncode == 0:
+            return result.stdout.strip()
+        stderr = result.stderr.strip()
+        if "Invalid job id" in stderr:
+            return ""
+        raise ex.ChsSchedulerException(
+            f"scontrol show job {job_id} failed: {stderr or result.returncode}"
+        )
+
+    def _ensure_boot_tracker(self) -> slurm_dynamic.SliceBootTracker | None:
+        """Returns the SliceBootTracker for active slice jobs, if any."""
+        if self._boot_tracker is not None:
+            return self._boot_tracker
+        inventory = self._load_workspace_tpu_inventory()
+        raw_jobs = inventory.get("tpu_slice_jobs") or {}
+        if not raw_jobs:
+            return None
+        tpu_slices = inventory.get("tpu_slices") or {}
+        specs = {
+            name: spec
+            for name, data in raw_jobs.items()
+            if (spec := self._slice_spec(name, data, tpu_slices)).job_id
+        }
+        if not specs:
+            return None
+        self._boot_tracker = slurm_dynamic.SliceBootTracker(specs)
+        return self._boot_tracker
+
+    def _ingest_slice_node_metadata(self) -> None:
+        """Ingests per-node GCE metadata JSON pushed by booted slice nodes."""
+        if not self._workspace_path:
+            return
+        nodes_dir = os.path.join(self._workspace_path, "configs", "nodes")
+        if not os.path.isdir(nodes_dir):
+            return
+        slurm_dynamic.refresh_nfs_dir(nodes_dir)
+        try:
+            entries = sorted(os.listdir(nodes_dir))
+        except OSError:
+            return
+
+        new_ids: dict[str, str] = {}
+        new_hosts: dict[str, str] = {}
+        new_topo: list[tuple[str, str, str]] = []
+        for entry in entries:
+            if entry.startswith(".") or not entry.endswith(".json"):
+                continue
+            payload = file_utils.load_json(os.path.join(nodes_dir, entry), dict)
+            if not payload:
+                continue
+            node = str(
+                payload.get("node") or entry.removesuffix(".json")
+            ).strip()
+            if not node:
+                continue
+            if inst_id := str(payload.get("instance_id") or "").strip():
+                new_ids[node] = inst_id
+            physical_host = str(payload.get("physical_host") or "").strip()
+            topo = payload.get("physical_host_topology")
+            if isinstance(topo, dict):
+                block = str(topo.get("block") or "").strip()
+                subblock = str(
+                    topo.get("subblock") or topo.get("subBlock") or ""
+                ).strip()
+                host = str(topo.get("host") or "").strip()
+                if not physical_host and block and subblock and host:
+                    physical_host = f"/{block}/{subblock}/{host}"
+                if block or subblock:
+                    new_topo.append(
+                        (
+                            node,
+                            block or "default-block",
+                            subblock or "default-subblock",
+                        )
+                    )
+            if physical_host:
+                new_hosts[node] = physical_host
+
+        if new_ids or new_hosts:
+            if self._app_data and self._workspace_name:
+                run_data = self._app_data.get_run(self._workspace_name) or {}
+                merged = {
+                    "node_to_instance_id": {
+                        **(run_data.get("node_to_instance_id") or {}),
+                        **new_ids,
+                    },
+                    "node_to_physical_host": {
+                        **(run_data.get("node_to_physical_host") or {}),
+                        **new_hosts,
+                    },
+                }
+                self.node_to_instance_id.update(merged["node_to_instance_id"])
+                self.node_to_physical_host.update(
+                    merged["node_to_physical_host"]
+                )
+                self._app_data.update_run(self._workspace_name, merged)
+            else:
+                self.node_to_instance_id.update(new_ids)
+                self.node_to_physical_host.update(new_hosts)
+
+        if new_topo:
+            topology = load_topology(self._workspace_path)
+            for node, block, subblock in new_topo:
+                nodes_list = topology.setdefault(block, {}).setdefault(
+                    subblock, []
+                )
+                if node not in nodes_list:
+                    nodes_list.append(node)
+            topo_path = os.path.join(self._workspace_path, "topology.json")
+            try:
+                with file_utils.atomic_open(topo_path, "w") as f:
+                    json.dump(topology, f)
+            except OSError as e:
+                logger.debug(
+                    "Failed to update topology.json at %s: %s", topo_path, e
+                )
+
+    @staticmethod
+    def _boot_failure_message(res: slurm_dynamic.BootResult) -> str:
+        """Formats a failed or cancelled BootResult for logs."""
+        if res.cancelled or not res.reason:
+            return res.message
+        return f"{res.reason}: {res.message}"
+
+    def _poll_slice_startup(
+        self, tracker: slurm_dynamic.SliceBootTracker
+    ) -> None:
+        """Polls unsettled slice startup, cancels failed slices, and logs."""
+        if not tracker.unsettled:
+            return
+        newly_booted, newly_failed = tracker.poll(self._show_slice_job)
+        for name in newly_booted:
+            spec = tracker.slices[name]
+            logger.info(
+                "TPU slice %s (%s) is up on %s (job %s).",
+                name,
+                spec.layout or spec.partition,
+                format_names(list(spec.nodes)),
+                spec.job_id,
+            )
+        if not newly_failed:
+            return
+        self._cancel_slice_jobs(
+            [res.job_id for res in newly_failed.values() if not res.cancelled],
+            "TPU slices that did not come up",
+        )
+        all_failed = not tracker.unsettled and not tracker.booted
+        if not all_failed:
+            for name, res in newly_failed.items():
+                spec = tracker.slices[name]
+                logger.warning(
+                    "TPU slice %s (%s) is not tested: %s",
+                    name,
+                    spec.layout or spec.partition,
+                    self._boot_failure_message(res),
+                )
+            return
+        if all(r.cancelled for r in tracker.results.values()):
+            ids = format_names(
+                [s.job_id for s in tracker.slices.values()], MAX_NAMES_SHOWN
+            )
+            raise ex.ChsExecutionException(
+                f"Run cancelled while TPU slices were starting "
+                f"(slice jobs {ids})."
+            )
+        parts = ", ".join(
+            dict.fromkeys(
+                s.partition for s in tracker.slices.values() if s.partition
+            )
+        )
+        where = f" on {parts}" if parts else ""
+        causes = "; ".join(
+            f"{n}: {self._boot_failure_message(r)}"
+            for n, r in tracker.results.items()
+        )
+        raise ex.ChsExecutionException(
+            f"No TPU slice came up{where}: {causes.rstrip('.')}."
+        )
+
+    def _query_slice_holders(
+        self, holders: list[str]
+    ) -> dict[str, tuple[str, str]]:
+        """Returns {job_id: (raw_state, JobStatus)} using squeue then sacct."""
+        holder_set = set(holders)
+        states: dict[str, str] = {}
+        try:
+            sq = self._run_slurm_cmd(
+                ["squeue", "--all", "--noheader", "--format=%A|%T"]
+            )
+            if sq.returncode == 0:
+                for line in sq.stdout.splitlines():
+                    jid, _, state = line.partition("|")
+                    jid = jid.strip()
+                    tokens = state.strip().split()
+                    if jid in holder_set and tokens:
+                        states[jid] = tokens[0]
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.debug("squeue failed for slice jobs: %s", e)
+
+        remaining = [h for h in holders if h not in states]
+        if remaining:
+            cmd = [
+                "sacct",
+                "-j",
+                ",".join(remaining),
+                "-X",
+                "--noheader",
+                "-P",
+                "--format=JobID,State",
+            ]
+            try:
+                result = self._run_slurm_cmd(cmd)
+                if result.returncode == 0:
+                    for line in result.stdout.splitlines():
+                        jid, _, state = line.partition("|")
+                        jid = jid.strip()
+                        tokens = state.strip().split()
+                        if jid in holder_set and tokens:
+                            states[jid] = tokens[0]
+            except (OSError, subprocess.SubprocessError) as e:
+                logger.debug("sacct failed for slice jobs: %s", e)
+
+        resolved: dict[str, tuple[str, str]] = {}
+        for holder in holders:
+            state = states.get(holder)
+            if state is None:
+                state = slurm_dynamic.parse_scontrol_job(
+                    self._show_slice_job(holder)
+                ).state
+                if not state:
+                    raise ex.ChsSchedulerException(
+                        f"Unable to determine state of Slurm job {holder}: "
+                        "not found in squeue, sacct, or scontrol."
+                    )
+            resolved[holder] = (state, slurm_dynamic.holder_job_status(state))
+        return resolved
+
+    def _slice_experiment_statuses(self, job_ids: list[str]) -> dict[str, str]:
+        """Returns statuses for slice-scoped experiment IDs."""
+        tracker = self._ensure_boot_tracker()
+        unsettled: set[str] = set()
+        failed: dict[str, slurm_dynamic.BootResult] = {}
+        if tracker is not None:
+            self._poll_slice_startup(tracker)
+            unsettled = {tracker.slices[n].job_id for n in tracker.unsettled}
+            failed = {
+                tracker.slices[n].job_id: r
+                for n, r in tracker.results.items()
+                if r.reason or r.cancelled
+            }
+
+        statuses: dict[str, str] = {}
+        post_boot_ids: list[str] = []
+        for job_id in job_ids:
+            holder = job_id.partition(":")[0]
+            if job_id in self._lost_jobs:
+                statuses[job_id] = JobStatus.DEADLINE.value
+            elif holder in unsettled:
+                statuses[job_id] = JobStatus.PENDING.value
+            elif holder in failed:
+                res = failed[holder]
+                if res.cancelled:
+                    statuses[job_id] = JobStatus.CANCELLED.value
+                else:
+                    statuses[job_id] = JobStatus.DEADLINE.value
+                    self._lost_jobs[job_id] = (
+                        res.reason or ReasonCode.NOT_SCHEDULED
+                    )
+            else:
+                post_boot_ids.append(job_id)
+
+        if not post_boot_ids:
+            return statuses
+
+        holders = sorted({j.split(":", 1)[0] for j in post_boot_ids})
+        holder_info = self._query_slice_holders(holders)
+        requeued = (
+            [
+                hid
+                for hid, (_, status) in holder_info.items()
+                if status == JobStatus.PENDING.value
+            ]
+            if tracker is not None
+            else []
+        )
+        requeued_set = set(requeued)
+        refreshed_dirs: set[str] = set()
+        lost: dict[tuple[str, str], list[str]] = {}
+        for job_id in post_boot_ids:
+            holder, _, exp_key = job_id.partition(":")
+            state, status = holder_info[holder]
+            ended = JobStatus.is_terminal(status) or holder in requeued_set
+            exp_dir = (
+                os.path.join(self._workspace_path, "experiments", exp_key)
+                if self._workspace_path
+                else ""
+            )
+            exit_code = _read_exit_code(exp_dir)
+            if (
+                exp_dir
+                and ended
+                and exit_code is None
+                and exp_dir not in refreshed_dirs
+            ):
+                slurm_dynamic.refresh_nfs_dir(exp_dir)
+                refreshed_dirs.add(exp_dir)
+                exit_code = _read_exit_code(exp_dir)
+            sig_codes = (130, 137, 143) if ended else (130, 143)
+            if exit_code is not None and (
+                exit_code not in sig_codes
+                or status == JobStatus.COMPLETED.value
+            ):
+                statuses[job_id] = JobStatus.COMPLETED.value
+            elif not ended or status in (
+                JobStatus.CANCELLED.value,
+                JobStatus.TIMEOUT.value,
+                JobStatus.DEADLINE.value,
+            ):
+                statuses[job_id] = status
+            else:
+                statuses[job_id] = JobStatus.DEADLINE.value
+                self._lost_jobs[job_id] = ReasonCode.SLICE_LOST
+                lost.setdefault((holder, state), []).append(exp_key)
+
+        if requeued:
+            self._cancel_slice_jobs(requeued, "requeued TPU slice jobs")
+        for (holder, state), names in lost.items():
+            logger.warning(
+                "TPU slice job %s ended (%s) before %d test(s) finished: %s. "
+                "They are reported as incomplete (TPU slice lost).",
+                holder,
+                state or "unknown state",
+                len(names),
+                format_names(names, MAX_NAMES_SHOWN),
+            )
+        return statuses
+
     def get_job_statuses(self, job_ids: list[str]) -> dict[str, str]:
         """Gets job statuses from live squeue first, falling back to sacct."""
         if not job_ids:
             return {}
+
+        slice_ids = [job for job in job_ids if ":" in job]
+        if slice_ids:
+            statuses = self._slice_experiment_statuses(slice_ids)
+            if len(slice_ids) != len(job_ids):
+                ordinary = [job for job in job_ids if ":" not in job]
+                statuses.update(self.get_job_statuses(ordinary))
+            return statuses
 
         statuses = {jid: JobStatus.UNKNOWN.value for jid in job_ids}
         wanted = set(job_ids)
@@ -835,12 +1612,13 @@ class SlurmScheduler(BaseScheduler):
             ) from e
 
     def cancel_jobs(self, job_ids: list[str]) -> None:
-        """Cancels the given jobs using scancel."""
+        """Cancels the given jobs (or their owning TPU slice jobs)."""
         if not job_ids:
             logger.warning("No job IDs to cancel.")
             return
 
-        cmd = ["scancel", ",".join(job_ids)]
+        job_ids = list(dict.fromkeys(j.split(":", 1)[0] for j in job_ids))
+        cmd = ["scancel", *job_ids]
         try:
             result = self._run_slurm_cmd(cmd)
             if result.returncode == 0:
@@ -1036,7 +1814,7 @@ class SlurmScheduler(BaseScheduler):
             return
         logger.debug("Cancelling %d Slurm jobs of %s.", len(job_ids), scope)
         try:
-            result = self._run_slurm_cmd(["scancel", ",".join(job_ids)])
+            result = self._run_slurm_cmd(["scancel", *job_ids])
         except (OSError, subprocess.SubprocessError) as e:
             raise ex.ChsCancellationException(
                 f"Failed to cancel the Slurm jobs of {scope}: "

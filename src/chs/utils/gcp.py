@@ -17,7 +17,7 @@ import functools
 import logging
 import threading
 from typing import Any
-from chs.resources import normalize_machine_type
+from chs.resources import is_tpu, normalize_machine_type
 from chs.exceptions import ChsSchedulerException
 
 logger = logging.getLogger(__name__)
@@ -51,7 +51,8 @@ def query_gce_instances_info(
     Returns:
         A dict mapping instance name to a dict containing 'machine_type',
         'instance_id' (string representation of numeric ID), and optional
-        'block' and 'subblock' fields when present.
+        'block', 'subblock' and 'physical_host' fields. For TPUs, a complete
+        topology supplies the host path if resourceStatus.physicalHost is empty.
     """
     # Lazy import to avoid heavy compute_v1 import overhead on CLI startup.
     from google.api_core.exceptions import GoogleAPICallError
@@ -90,17 +91,23 @@ def query_gce_instances_info(
                             "instance_id": str(instance.id),
                             "zone": zone.removeprefix("zones/"),
                         }
-                        if instance.resource_status:
-                            topo = (
-                                instance.resource_status.physical_host_topology
-                            )
+                        status = instance.resource_status
+                        if status:
+                            host = status.physical_host
+                            topo = status.physical_host_topology
                             if topo:
-                                if topo.block and isinstance(topo.block, str):
-                                    instance_info["block"] = topo.block
-                                if topo.subblock and isinstance(
-                                    topo.subblock, str
-                                ):
-                                    instance_info["subblock"] = topo.subblock
+                                for key in ("block", "subblock"):
+                                    val = getattr(topo, key, None)
+                                    if val and isinstance(val, str):
+                                        instance_info[key] = val
+                                if not host and is_tpu(normalized_machine_type):
+                                    parts = topo.block, topo.subblock, topo.host
+                                    if all(
+                                        p and isinstance(p, str) for p in parts
+                                    ):
+                                        host = "/" + "/".join(parts)
+                            if host and isinstance(host, str):
+                                instance_info["physical_host"] = host
                         batch_info[instance.name] = instance_info
         except (GoogleAPICallError, GoogleAuthError) as e:
             raise ChsSchedulerException(f"Failed to query GCE API: {e}") from e

@@ -300,6 +300,10 @@ class BOHGenerator:
             for name in matcher.match(ctx):
                 metrics_by_node[name].append(metric)
 
+        physical_hosts: dict[str, str] = {}
+        if "physical_hosts" in template.metadata.fields:
+            physical_hosts = dict(template.metadata["physical_hosts"])
+            del template.metadata.fields["physical_hosts"]
         split_results = []
         for target in targets:
             node_result = pb.TestResult()
@@ -307,6 +311,10 @@ class BOHGenerator:
             node_result.target_resources.add(
                 node_name=target.node_name, instance_id=target.instance_id
             )
+            if node_host := physical_hosts.get(target.node_name):
+                node_result.metadata.update(
+                    {"physical_hosts": {target.node_name: node_host}}
+                )
             node_result.metrics.extend(
                 metrics_by_node[target.node_name.strip()]
             )
@@ -633,6 +641,7 @@ class BOHGenerator:
         self._add_system_info_from_app_data(run_data)
 
         node_mapping = run_data.get("node_to_instance_id", {})
+        host_mapping = run_data.get("node_to_physical_host") or {}
         job_entries = run_data.get("job_entries", {})
         executed_exp_dirs = {
             job.get("experiment_dir")
@@ -697,19 +706,16 @@ class BOHGenerator:
                 ].string_value = gcs_path
 
             node = ramble_vars.get("node")
-            if node:
-                inst_id = node_mapping.get(node, "")
+            target_nodes = [node] if node else ramble_raw_vars.get("nodes", [])
+            for n in target_nodes:
                 test_result.target_resources.add(
-                    node_name=node, instance_id=inst_id
+                    node_name=n, instance_id=node_mapping.get(n, "")
                 )
-
-            else:
-                nodes = ramble_raw_vars.get("nodes", [])
-                for n in nodes:
-                    inst_id = node_mapping.get(n, "")
-                    test_result.target_resources.add(
-                        node_name=n, instance_id=inst_id
-                    )
+            hosts = {
+                n: host_mapping[n] for n in target_nodes if host_mapping.get(n)
+            }
+            if hosts:
+                test_result.metadata.update({"physical_hosts": hosts})
 
             resolved_name = self.pm.resolve_test_name(test_result.test_name)
             plugin = self.pm.get_plugin(resolved_name)

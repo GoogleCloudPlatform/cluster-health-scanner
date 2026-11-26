@@ -23,6 +23,7 @@ import textwrap
 from chs.constants import SLURM_RUN_ID_COMMENT_PREFIX
 from chs.exceptions import ChsExecutionException, ChsSchedulerException
 from chs.testkit import config as chs_config
+from chs.utils import file_utils
 from chs.utils.cluster import sanitize_dns_1123
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ TPU_INVENTORY_KEYS = (
     "tpu_static_single_host_pools",
     "tpu_node_addresses",
     "tpu_partially_busy_pools",
+    "tpu_slice_jobs",
 )
 INVENTORY_KEYS = ("nodes",) + TPU_INVENTORY_KEYS
 # Schedulers that write the inventory to INVENTORY_FILE, not ramble.yaml.
@@ -46,7 +48,7 @@ INVENTORY_SCHEDULERS = ("kubernetes", "slurm")
 
 def write_inventory(config_dir: str, inventory: dict) -> None:
     """Writes the cluster-wide inventory next to ramble.yaml."""
-    with open(os.path.join(config_dir, INVENTORY_FILE), "w") as f:
+    with file_utils.atomic_open(os.path.join(config_dir, INVENTORY_FILE)) as f:
         json.dump(inventory, f)
 
 
@@ -341,21 +343,27 @@ def build_slice_contexts(
     extra_sbatch_headers: dict | None = None,
     benchmark_config: str | None = None,
     benchmarks_dir: str | None = None,
+    requires_whole_slice: bool = False,
 ) -> list[tuple[str, dict]]:
+    """Builds per-slice experiments or per-host steps in Slurm slice jobs."""
     scheduler = variables.get("scheduler", "kubernetes")
-
-    if scheduler == "slurm":
-        context_dict = build_node_context(
-            variables,
-            extra_context=extra_context,
-            extra_sbatch_headers=extra_sbatch_headers,
-            benchmark_config=benchmark_config,
-            benchmarks_dir=benchmarks_dir,
-        )
+    context_options: dict = {
+        "extra_context": extra_context,
+        "extra_sbatch_headers": extra_sbatch_headers,
+        "benchmark_config": benchmark_config,
+        "benchmarks_dir": benchmarks_dir,
+    }
+    if scheduler == "slurm" and not requires_whole_slice:
+        if not variables.get("nodes"):
+            return []
+        context_dict = build_node_context(variables, **context_options)
+        env = context_dict.setdefault("env_vars", {}).setdefault("set", {})
+        env["MY_NODE_NAME"] = "{node}"
+        add_slice_job_step_args(context_dict["variables"], "{node}")
         return [(f"{experiment_name}-{{node}}", context_dict)]
 
     tpu_slices = variables.get("tpu_slices", {})
-    if not tpu_slices:
+    if not tpu_slices and scheduler != "slurm":
         tpu_slices = {"default-slice": variables.get("nodes", [])}
 
     slice_topologies = variables.get("tpu_slice_topologies", {})
@@ -368,8 +376,9 @@ def build_slice_contexts(
 
     contexts = []
     for slice_id, slice_nodes in tpu_slices.items():
-        slice_vars = copy.deepcopy(shared_vars)
-        slice_vars["nodes"] = list(slice_nodes)
+        if scheduler == "slurm" and not slice_nodes:
+            continue
+        slice_vars = {**shared_vars, "nodes": list(slice_nodes)}
 
         slice_topology = slice_topologies.get(slice_id)
         if slice_topology:
@@ -385,12 +394,11 @@ def build_slice_contexts(
                 f"{experiment_name}-{sanitize_dns_1123(str(slice_id))}"
             )
 
-        context_dict = build_cluster_context(
-            slice_vars,
-            extra_context=extra_context,
-            benchmark_config=benchmark_config,
-            benchmarks_dir=benchmarks_dir,
-        )
+        context_dict = build_cluster_context(slice_vars, **context_options)
+        if scheduler == "slurm":
+            add_slice_job_step_args(
+                context_dict["variables"], ",".join(slice_nodes)
+            )
         if not slice_topology:
             context_dict["variables"]["node_selector_yaml"] = ""
         contexts.append((slice_experiment_name, context_dict))
@@ -512,6 +520,22 @@ def build_multislice_contexts(
         benchmarks_dir=benchmarks_dir,
     )
     return [(experiment_name, context_dict)]
+
+
+def add_slice_job_step_args(variables: dict, nodes: str) -> None:
+    """Pins each srun step of an experiment running inside a slice job."""
+    node_list = [n for n in nodes.split(",") if n.strip()]
+    if not node_list:
+        return
+    n_nodes = len(node_list)
+    minutes = max(1, math.ceil(_int_var(variables, "timeout") / 60))
+    step_args = (
+        f"-N {n_nodes} -w {nodes} --gres=tpu:{{tpu_chips_per_node}} "
+        f"--time={minutes}"
+    )
+    variables["srun_args"] = (
+        f"{step_args} {variables.get('srun_args') or ''}".strip()
+    )
 
 
 def annotate_slice_topology(slice_vars: dict) -> None:

@@ -100,6 +100,7 @@ class IncompleteLabelTest(unittest.TestCase):
             ReasonCode.NOT_SCHEDULED: "Not scheduled",
             ReasonCode.NODE_BUSY: "Node busy",
             ReasonCode.STATUS_UNAVAILABLE: "Status unavailable",
+            ReasonCode.SLICE_LOST: "TPU slice lost",
         }
         self.assertCountEqual(labels, list(ReasonCode))
         for code, label in labels.items():

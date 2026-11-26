@@ -175,6 +175,7 @@ class TestCli(unittest.TestCase):
             BaseScheduler.format_skipped_summary(self.mock_scheduler)
         )
         self.mock_scheduler.get_tpu_slice_summary.return_value = None
+        self.mock_scheduler.get_run_metadata.return_value = {}
         self.mock_scheduler.get_nodes_under_test.return_value = ["node1"]
         self.mock_scheduler.find_runs_targeting_nodes.return_value = {}
         self.mock_scheduler.cancel_run.return_value = True
@@ -544,6 +545,7 @@ class TestCli(unittest.TestCase):
             s.nodelists_arg = None
             s.get_nodes_under_test.return_value = ["node1"]
             s.find_runs_targeting_nodes.return_value = {}
+            s.get_run_metadata.return_value = {}
             s.detect_nodes_hardware.return_value = ["a3-megagpu-8g"]
             s.run_preflight_checks.side_effect = (
                 lambda tests=None, *args, **kwargs: tests
@@ -4314,6 +4316,7 @@ class TestCli(unittest.TestCase):
         mock_scheduler.get_nodes_under_test.return_value = ["node1"]
         mock_scheduler.filter_partial_tpu_slices.return_value = ["node1"]
         mock_scheduler.find_runs_targeting_nodes.return_value = {}
+        mock_scheduler.get_run_metadata.return_value = {}
         mock_scheduler.detect_nodes_hardware.return_value = ["a3-megagpu-8g"]
         mock_scheduler.run_preflight_checks.side_effect = (
             lambda tests=None, *args, **kwargs: tests

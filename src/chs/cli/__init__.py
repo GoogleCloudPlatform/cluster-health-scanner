@@ -2389,6 +2389,7 @@ def run(
         "command_statement": command_statement,
         "storage": run_storage_config,
         "node_to_instance_id": scheduler_obj.node_to_instance_id,
+        **scheduler_obj.get_run_metadata(nodes_under_test, machine_type),
         "deadline": deadline,
         "tests": parsed_tests,
         "suite": suite,

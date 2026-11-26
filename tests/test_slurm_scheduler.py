@@ -524,7 +524,7 @@ class TestSlurmRunsTargetingNodes(unittest.TestCase):
             fake.commands("squeue"),
             [["squeue", "--all", "--noheader", "--format=%A|%k"]],
         )
-        self.assertEqual(fake.commands("scancel"), [["scancel", "10,11"]])
+        self.assertEqual(fake.commands("scancel"), [["scancel", "10", "11"]])
 
     def test_cancel_all_runs_covers_chs_jobs_of_all_users(self):
         fake = self._patch_slurm(
@@ -542,7 +542,7 @@ class TestSlurmRunsTargetingNodes(unittest.TestCase):
             fake.commands("squeue"),
             [["squeue", "--all", "--noheader", "--format=%A|%k"]],
         )
-        self.assertEqual(fake.commands("scancel"), [["scancel", "10,11"]])
+        self.assertEqual(fake.commands("scancel"), [["scancel", "10", "11"]])
 
     def test_cancel_all_runs_selects_jobs_by_comment_not_name(self):
         def run(cmd, check=False, timeout=None):

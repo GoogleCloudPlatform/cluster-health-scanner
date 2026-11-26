@@ -18,7 +18,6 @@ from unittest.mock import ANY, MagicMock, patch
 
 from chs.exceptions import ChsSchedulerException
 from chs.ramble_manager import RambleManager  # noqa: E402
-from chs.schedulers.kubernetes import KubernetesScheduler  # noqa: E402
 from chs.schedulers.slurm import SlurmScheduler  # noqa: E402
 from chs.utils.lifecycle import JobState, ReasonCode
 
@@ -32,9 +31,11 @@ class TestJobMonitoring(unittest.TestCase):
                 workspace_name="test_run",
                 run_command=self.mock_run_command,
             )
-        # Default to Kubernetes for existing tests, can override in
-        # specific tests
-        self.manager._scheduler = KubernetesScheduler()
+        self.enterContext(
+            patch.object(
+                self.manager, "get_scheduler_type", return_value="kubernetes"
+            )
+        )
 
     @patch("os.listdir")
     @patch("os.path.exists")
@@ -143,36 +144,44 @@ class TestJobMonitoring(unittest.TestCase):
         mapping = self.manager._map_jobs_to_log_paths()
         self.assertEqual(mapping, {})
 
-    @patch("time.sleep")
     @patch("chs.ramble_manager.get_scheduler")
-    def test_monitor_jobs_slurm(self, mock_get_scheduler, mock_sleep):
-        # Setup for Slurm
-        mock_scheduler = MagicMock(spec=SlurmScheduler)
-        mock_scheduler.name = "slurm"
-        mock_get_scheduler.return_value = mock_scheduler
-
-        # Override scheduler on manager (though get_scheduler mock handles it)
-        self.manager._scheduler = mock_scheduler
-
+    @patch("chs.ramble_manager.time")
+    def test_monitor_jobs_slurm_defers_only_slice_timeouts(
+        self, clock, factory
+    ):
+        factory.side_effect = AssertionError("Replaced configured scheduler")
+        scheduler = self.manager._scheduler = SlurmScheduler()
+        slice_job = "301:tpu-info/w/info-0"
+        app_data = self.manager._app_data = MagicMock()
+        app_data.get_run.return_value = {
+            "deadline": 1,
+            "job_entries": {slice_job: {}, "302": {}},
+        }
+        pending = dict.fromkeys([slice_job, "302"], JobState("PENDING"))
+        clock.time.side_effect = lambda: sum(
+            call.args[0] for call in clock.sleep.call_args_list
+        )
         with (
-            patch.object(self.manager, "get_job_ids", return_value=["job-1"]),
             patch.object(
-                self.manager, "_map_jobs_to_log_paths", return_value={}
+                scheduler,
+                "poll_jobs",
+                side_effect=[
+                    pending,
+                    pending.copy(),
+                    {slice_job: JobState("COMPLETED")},
+                ],
             ),
+            patch.object(scheduler, "cancel_jobs") as cancel,
+            patch.object(scheduler, "fetch_job_log") as fetch,
         ):
-            # Mock completion
-            mock_scheduler.poll_jobs.side_effect = [
-                {"job-1": JobState("RUNNING")},
-                {"job-1": JobState("COMPLETED")},
-            ]
+            self.manager.wait_for_jobs(app_data, poll_interval=2)
 
-            # Execute
-            self.manager._monitor_jobs(MagicMock(), poll_interval=1, tier=None)
-
-            # Verify
-            self.assertEqual(mock_scheduler.poll_jobs.call_count, 2)
-            # Should NOT have called fetch_job_log (no map)
-            mock_scheduler.fetch_job_log.assert_not_called()
+        self.assertEqual(scheduler._workspace_path, self.manager.path)
+        cancel.assert_called_once_with(["302"])
+        fetch.assert_not_called()
+        app_data.update_run_status.assert_called_with(
+            "test_run", {slice_job: JobState("COMPLETED")}
+        )
 
     @patch("time.sleep", side_effect=KeyboardInterrupt)
     @patch("chs.ramble_manager.get_scheduler")
@@ -348,6 +357,7 @@ class TestJobMonitoring(unittest.TestCase):
         mock_scheduler = MagicMock()
         mock_get_scheduler.return_value = mock_scheduler
         mock_scheduler.poll_jobs.return_value = {"job-1": JobState("PENDING")}
+        mock_scheduler.manages_startup_timeout.return_value = False
         mock_scheduler.get_start_failures.return_value = {}
 
         with (

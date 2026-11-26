@@ -214,9 +214,10 @@ class MultiNodePlugin(BaseTestPlugin):
 class SlicePlugin(BaseTestPlugin):
     """A test that runs across a TPU slice.
 
-    On Kubernetes this creates one experiment per slice; on Slurm it creates a
-    single node-templated experiment. Multi-host plugins that need an entire
-    slice set `requires_whole_slice = True`.
+    On Kubernetes this creates one experiment per slice. On Slurm, plugins
+    that need an entire slice (`requires_whole_slice = True`) get one
+    experiment per complete slice, and the others one experiment per node
+    inside the slice's job.
     """
 
     requires_whole_slice: ClassVar[bool] = False
@@ -231,6 +232,7 @@ class SlicePlugin(BaseTestPlugin):
             extra_sbatch_headers=self.extra_sbatch_headers,
             benchmark_config=self.benchmark_config,
             benchmarks_dir=self.benchmarks_dir,
+            requires_whole_slice=self.requires_whole_slice,
         )
 
 

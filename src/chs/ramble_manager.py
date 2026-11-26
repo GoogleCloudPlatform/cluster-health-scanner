@@ -73,6 +73,8 @@ def _file_size(path: str | os.PathLike[str] | None) -> int:
 class RambleManager:
     """A manager for Ramble workspaces used in CHS runs."""
 
+    _scheduler: BaseScheduler | None = None
+
     def __init__(
         self,
         base_dir: str,
@@ -286,7 +288,7 @@ class RambleManager:
         exec_cmd = self._prepare_ramble_command(cmd)
 
         merged_env = env.copy() if env else {}
-        if hasattr(self, "_scheduler"):
+        if self._scheduler is not None:
             merged_env.update(self._scheduler.get_extra_env())
 
         return self._execute_shell_command(
@@ -417,12 +419,12 @@ class RambleManager:
         """
 
         logger.debug("Executing experiments in %s...", self.path)
-        scheduler = get_scheduler(self.get_scheduler_type())
+        scheduler = self._get_scheduler()
         experiment_dirs = self._experiment_dirs_in_suite_order(active_tests)
-        if scheduler.submits_directly:
-            job_to_dir = scheduler.submit_experiments(experiment_dirs)
-            for experiment_dir in job_to_dir.values():
+        if scheduler.uses_custom_submission(self.path):
+            for experiment_dir in experiment_dirs:
                 self._write_submission_log(experiment_dir)
+            job_to_dir = scheduler.submit_experiments(experiment_dirs)
         else:
             self._run_experiment_scripts(active_tests)
             job_to_dir = {
@@ -514,12 +516,7 @@ class RambleManager:
           ChsCancellationException: If the jobs cannot be cancelled.
         """
         if scheduler_name is None:
-            registry_entry = self._app_data.get_run(self._workspace_name)
-            scheduler_name = (
-                registry_entry.get("scheduler", "slurm")
-                if registry_entry
-                else "slurm"
-            )
+            scheduler_name = self.get_scheduler_type()
         logger.debug("Using scheduler '%s' for canceling jobs.", scheduler_name)
         logger.debug("Canceling run %s in %s...", self._run_id, self.path)
         get_scheduler(scheduler_name).cancel_run(self._run_id)
@@ -660,7 +657,10 @@ class RambleManager:
         """
         job_log_map = self._map_jobs_to_log_paths()
         pending_log_fetches = set(job_log_map.keys())
-        scheduler = get_scheduler(self.get_scheduler_type())
+        scheduler = self._get_scheduler()
+        scheduler.bind_run_context(
+            app_data, self._workspace_name, getattr(self, "_path", "")
+        )
 
         job_order = self.get_job_ids()
         registry_jobs = set(job_order)
@@ -818,9 +818,9 @@ class RambleManager:
                                 pending_log_fetches.remove(job_id)
 
                             active_jobs.remove(job_id)
-                        elif status in (
-                            JobStatus.PENDING,
-                            JobStatus.UNKNOWN,
+                        elif (
+                            status == JobStatus.PENDING
+                            and not scheduler.manages_startup_timeout(job_id)
                         ):
                             if job_id not in pending_start_times:
                                 pending_start_times[job_id] = time.time()
@@ -961,15 +961,16 @@ class RambleManager:
             )
             raise
 
+    def _get_scheduler(self) -> BaseScheduler:
+        return self._scheduler or get_scheduler(self.get_scheduler_type())
+
     def get_scheduler_type(self) -> str:
-        """Retrieves scheduler type for this workspace from the registry."""
-        if hasattr(self, "_scheduler"):
+        """Returns the configured scheduler name or the one on record."""
+        if self._scheduler is not None:
             return self._scheduler.name
 
-        entry = self._app_data.get_run(self._workspace_name)
-        if entry:
-            return entry.get("scheduler", "slurm")
-        return "slurm"
+        entry = self._app_data.get_run(self._workspace_name) or {}
+        return entry.get("scheduler", "slurm")
 
     def _get_application_names(self, results_data: dict[str, Any]) -> set[str]:
         """Extracts unique application names from results data.
@@ -1172,6 +1173,11 @@ class RambleManager:
 
         workspace_dir = pathlib.Path(self._path)
 
+        scheduler = self._get_scheduler()
+        scheduler.sync_run_metadata(
+            self._app_data, self._workspace_name, self._path
+        )
+
         run_entry = self._app_data.get_run(self._workspace_name)
         storage_config = (
             run_entry.get("storage") if isinstance(run_entry, dict) else None
@@ -1190,7 +1196,7 @@ class RambleManager:
         boh_generator = BOHGenerator(
             results_json_path,
             base_log_dir=str(workspace_dir),
-            cluster_type=self.get_scheduler_type(),
+            cluster_type=scheduler.name,
             gcs_base_path=gcs_base_path,
             thresholds_path=thresholds_path,
             skip_validation=skip_validation,
@@ -1447,6 +1453,8 @@ class RambleManager:
                     "internal.log",
                     "--archive-pattern",
                     "debug.txt",
+                    "--archive-pattern",
+                    "slices/*",
                 ],
                 capture_output=True,
                 error_context="Failed to archive workspace",

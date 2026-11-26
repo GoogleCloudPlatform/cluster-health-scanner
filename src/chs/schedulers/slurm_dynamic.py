@@ -26,8 +26,15 @@ VMs (reservation, Spot, on demand) is up to Slurm.
 import collections
 import dataclasses
 import functools
+import itertools
+import logging
 import math
+import os
 import pathlib
+import re
+import shlex
+import tempfile
+import time
 from collections.abc import Callable, Collection, Iterable, Sequence
 
 from chs import exceptions as ex
@@ -44,6 +51,9 @@ from chs.schedulers.slurm_tpu import (
 )
 from chs.testkit import config as chs_config
 from chs.utils.formatting import MAX_NAMES_SHOWN, format_names
+from chs.utils.lifecycle import JobStatus, ReasonCode
+
+logger = logging.getLogger(__name__)
 
 _USABLE_STATES = frozenset({"idle", "idle~", "idle%", "idle!"})
 _DEFAULT_RESUME_TIMEOUT_SEC = 1200
@@ -127,6 +137,11 @@ class DynamicPartition:
     @property
     def powering_down(self) -> tuple[str, ...]:
         return tuple(n for s in self.nodesets for n in s.powering_down)
+
+    @property
+    def boot_budget(self) -> int:
+        """Seconds CHS waits for a slice's job to start."""
+        return self.suspend_timeout + self.resume_timeout + BOOT_MARGIN_SEC
 
     @property
     def machine_type(self) -> str:
@@ -575,3 +590,339 @@ def plan_dynamic_slices(
         skip_reasons=skip_reasons,
         selected_nodes=[n for p in plan for n in p.nodes],
     )
+
+
+BOOT_MARGIN_SEC = 300
+_WAITING_STATES = frozenset(
+    {"PENDING", "CONFIGURING", "REQUEUED", "REQUEUE_FED", "REQUEUE_HOLD"}
+)
+_RUNNING_STATES = frozenset(
+    {
+        "RUNNING",
+        "COMPLETING",
+        "STAGE_OUT",
+        "SIGNALING",
+        "RESIZING",
+        "SUSPENDED",
+        "STOPPED",
+    }
+)
+_STARTED_STATES = frozenset(
+    {
+        "RUNNING",
+        "STAGE_OUT",
+        "SIGNALING",
+        "RESIZING",
+        "SUSPENDED",
+        "STOPPED",
+        "COMPLETED",
+    }
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class SlurmJob:
+    """Fields extracted from multiline `scontrol show job` output."""
+
+    state: str = ""
+    reason: str = ""
+    admin_comment: str = ""
+
+
+def _extract_job_field(output: str, pattern: str) -> str:
+    match = re.search(pattern, output, re.MULTILINE)
+    value = match.group(1).strip() if match else ""
+    return "" if value.lower() == "(null)" else value
+
+
+def parse_scontrol_job(output: str) -> SlurmJob:
+    """Parses key fields from multiline `scontrol show job` output."""
+    reason = _extract_job_field(
+        output, r"(?:^|\s)Reason=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_/:]*=|$)"
+    )
+    if reason.lower() == "none":
+        reason = ""
+    admin_comment = _extract_job_field(
+        output,
+        r"^[ \t]*AdminComment=(.*(?:\n(?![ \t]*[A-Za-z_][A-Za-z0-9_/:]*=).*)*)",
+    )
+    return SlurmJob(
+        state=_extract_job_field(output, r"(?:^|\s)JobState=(\S+)"),
+        reason=reason,
+        admin_comment=admin_comment,
+    )
+
+
+def holder_job_status(state: str) -> str:
+    """Maps a Slurm holder job state to a JobStatus value."""
+    upper = state.upper()
+    if upper in _WAITING_STATES:
+        return JobStatus.PENDING.value
+    if upper in _RUNNING_STATES:
+        return JobStatus.RUNNING.value
+    return JobStatus.from_string(upper)
+
+
+@dataclasses.dataclass(frozen=True)
+class BootResult:
+    """Outcome of waiting for a slice job to start."""
+
+    job_id: str
+    cancelled: bool = False
+    reason: ReasonCode | None = None
+    message: str = ""
+
+
+def refresh_nfs_dir(directory: str) -> None:
+    """Forces Linux NFSv3 negative-dentry refresh via sentinel create/unlink."""
+    if not directory:
+        return
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=directory, prefix=".chs_nfs_sync."
+        ):
+            pass
+    except OSError:
+        return
+
+
+@dataclasses.dataclass(frozen=True)
+class SliceBootSpec:
+    """Metadata of a submitted slice job tracked during startup."""
+
+    name: str
+    job_id: str
+    dir: str
+    partition: str
+    layout: str
+    nodes: tuple[str, ...]
+    is_dynamic: bool = True
+    boot_budget: int = _DEFAULT_RESUME_TIMEOUT_SEC + BOOT_MARGIN_SEC
+
+    @property
+    def started_path(self) -> str:
+        return (
+            os.path.join(self.dir, f"{self.name}.started") if self.dir else ""
+        )
+
+    @classmethod
+    def from_inventory(cls, name: str, data: dict) -> "SliceBootSpec":
+        is_dynamic = bool(data.get("is_dynamic", True))
+        default_budget = BOOT_MARGIN_SEC + (
+            _DEFAULT_RESUME_TIMEOUT_SEC if is_dynamic else 0
+        )
+        raw_budget = data.get("boot_budget")
+        return cls(
+            name=name,
+            job_id=str(data.get("job_id", "")),
+            dir=str(data.get("dir", "")),
+            partition=str(data.get("partition", "")),
+            layout=str(data.get("layout", "")),
+            nodes=tuple(data.get("nodes") or ()),
+            is_dynamic=is_dynamic,
+            boot_budget=(
+                default_budget if raw_budget in (None, "") else int(raw_budget)
+            ),
+        )
+
+
+class SliceBootTracker:
+    """Tracks async startup of TPU slice jobs across polls."""
+
+    def __init__(
+        self,
+        slices: dict[str, SliceBootSpec],
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.slices = dict(slices)
+        self.clock = clock or time.monotonic
+        self.start = self.clock()
+        self.last_log = self.start
+        self.results: dict[str, BootResult] = {}
+
+    @property
+    def unsettled(self) -> list[str]:
+        return [name for name in self.slices if name not in self.results]
+
+    @property
+    def booted(self) -> list[str]:
+        return [
+            name
+            for name, res in self.results.items()
+            if not res.reason and not res.cancelled
+        ]
+
+    def poll(
+        self, show_job: Callable[[str], str]
+    ) -> tuple[list[str], dict[str, BootResult]]:
+        """Polls unsettled slice jobs; returns (newly_booted, newly_failed)."""
+        newly_booted: list[str] = []
+        newly_failed: dict[str, BootResult] = {}
+        states: dict[str, str] = {}
+        for name in self.unsettled:
+            spec = self.slices[name]
+            job = parse_scontrol_job(
+                show_job(spec.job_id) if spec.job_id else ""
+            )
+            state = job.state.upper()
+            waiting = state in _WAITING_STATES
+            started = state in _STARTED_STATES
+            marker = spec.started_path
+            if not started and marker:
+                started = os.path.exists(marker)
+                if not started and state not in ("PENDING", "CONFIGURING"):
+                    refresh_nfs_dir(spec.dir)
+                    started = os.path.exists(marker)
+            if started:
+                newly_booted.append(name)
+                continue
+
+            now = self.clock()
+            reason = job.reason
+            admin = job.admin_comment
+            failed: BootResult | None = None
+            if waiting or state == "COMPLETING":
+                if now - self.start >= spec.boot_budget:
+                    detail = (f", reason {reason}" if reason else "") + (
+                        f": {admin}" if admin else ""
+                    )
+                    failed = BootResult(
+                        spec.job_id,
+                        reason=ReasonCode.NOT_SCHEDULED,
+                        message=(
+                            f"not up within {spec.boot_budget // 60} min "
+                            f"(state {state}{detail})"
+                        ),
+                    )
+            elif state == "CANCELLED":
+                failed = BootResult(
+                    spec.job_id,
+                    cancelled=True,
+                    message="slice job cancelled before start",
+                )
+            else:
+                detail = (f": {admin}" if admin else "") + (
+                    f" (reason {reason})" if reason else ""
+                )
+                failed = BootResult(
+                    spec.job_id,
+                    reason=ReasonCode.NOT_SCHEDULED,
+                    message=(
+                        f"slice job ended {state or 'early'} before start"
+                        f"{detail}"
+                    ),
+                )
+            if failed is None:
+                states[name] = state
+            else:
+                newly_failed[name] = failed
+
+        for name in newly_booted:
+            self.results[name] = BootResult(self.slices[name].job_id)
+        self.results.update(newly_failed)
+        if states and self.clock() - self.last_log >= 60:
+            self.last_log = self.clock()
+            logger.info(
+                "Waiting for TPU slices (%d min): %s",
+                int(self.last_log - self.start) // 60,
+                format_names(
+                    [f"{n} {states[n]}" for n in sorted(states)],
+                    MAX_NAMES_SHOWN,
+                ),
+            )
+        return newly_booted, newly_failed
+
+
+_NODE_METADATA_PYTHON = """\
+import http.client, json, os, pathlib, socket, sys, urllib.request
+nodes_dir = sys.argv[1]
+base = "http://metadata.google.internal/computeMetadata/v1/"
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def get(p):
+    try:
+        req = urllib.request.Request(
+            base + p, headers={"Metadata-Flavor": "Google"}
+        )
+        with opener.open(req, timeout=3) as r:
+            return r.read().decode("utf-8", "replace").strip()
+    except (OSError, http.client.HTTPException):
+        return ""
+node = os.environ.get("SLURMD_NODENAME") or socket.gethostname()
+try:
+    raw = get("instance/attributes/physical_host_topology")
+    topo = json.loads(raw) if raw else {}
+except ValueError:
+    topo = {}
+data = {
+    "node": node,
+    "instance_id": get("instance/id"),
+    "physical_host": get("instance/attributes/physical_host"),
+    "physical_host_topology": topo if isinstance(topo, dict) else {},
+}
+tmp = os.path.join(nodes_dir, f".{node}.json.tmp")
+pathlib.Path(tmp).write_text(json.dumps(data), encoding="utf-8")
+os.replace(tmp, os.path.join(nodes_dir, f"{node}.json"))
+"""
+
+
+def render_slice_script(
+    rows: list[tuple[str, str]],
+    *,
+    started_marker: str = "started",
+    nodes_dir: str = "nodes",
+) -> str:
+    """Renders the self-contained sbatch script for a TPU slice."""
+    quoted_started = shlex.quote(started_marker)
+    quoted_nodes = shlex.quote(nodes_dir)
+    lines = [
+        "#!/bin/bash",
+        "set -u",
+        "",
+        "trap 'p=$(jobs -p); [[ -n $p ]] && kill -TERM $p 2>/dev/null || true; "
+        "wait; exit 143' TERM",
+        "trap 'p=$(jobs -p); [[ -n $p ]] && kill -TERM $p 2>/dev/null || true; "
+        "wait; exit 130' INT",
+        f"if [[ ${{SLURM_RESTART_COUNT:-0}} -gt 0 "
+        f"&& -e {quoted_started} ]]; then",
+        '  echo "CHS: slice requeued after start; aborting." >&2',
+        "  exit 1",
+        "fi",
+        f"mkdir -p {quoted_nodes}",
+        'timeout 30 srun --nodes="${SLURM_JOB_NUM_NODES:-1}" \\',
+        '  --ntasks="${SLURM_JOB_NUM_NODES:-1}" --ntasks-per-node=1 \\',
+        "  --kill-on-bad-exit=0 --wait=10 \\",
+        f"  python3 -c {shlex.quote(_NODE_METADATA_PYTHON)} "
+        f"{quoted_nodes} || true",
+        f"touch {quoted_started} || exit 1",
+        "",
+        "run_exp() {",
+        "  local script=$1",
+        "  local dir child rc",
+        '  dir=$(dirname "$script")',
+        '  rm -f "$dir/.chs_exit" || return 1',
+        '  (cd "$dir" && exec bash "$script" </dev/null '
+        '>"$dir/slurm-$SLURM_JOB_ID.out" \\',
+        '    2>"$dir/slurm-$SLURM_JOB_ID.err") &',
+        "  child=$!",
+        '  trap \'kill -TERM "$child" 2>/dev/null || true; '
+        'wait "$child" 2>/dev/null || true; exit 143\' TERM',
+        '  wait "$child"',
+        "  rc=$?",
+        "  trap - TERM",
+        '  echo "$rc" >"$dir/.chs_exit.tmp" &&',
+        '    mv "$dir/.chs_exit.tmp" "$dir/.chs_exit"',
+        "}",
+    ]
+    for group, batch in itertools.groupby(rows, key=lambda row: row[0]):
+        items = [shlex.quote(script) for _, script in batch]
+        lines.append("")
+        lines.append(
+            f'echo "CHS: $(date -u +%FT%TZ) running" {shlex.quote(group)}'
+        )
+        for script in items:
+            lines.append(f"run_exp {script} &")
+        lines.append("wait")
+
+    lines.append("")
+    lines.append('echo "CHS: $(date -u +%FT%TZ) all tests done"')
+    return "\n".join(lines) + "\n"

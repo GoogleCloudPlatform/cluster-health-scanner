@@ -27,6 +27,8 @@ from unittest import mock
 from chs import constants
 from chs.ramble_manager import RambleManager
 from chs.exceptions import ChsException
+from chs.schedulers.slurm import SlurmScheduler
+from chs.testkit.context import write_inventory
 
 
 class TestRambleManager(unittest.TestCase):
@@ -262,7 +264,6 @@ class TestRambleManager(unittest.TestCase):
         self.assertEqual(kwargs["env"].get("EXTRA_VAR"), "value")
 
     def _write_all_experiments(self, manager, experiment_dirs):
-        os.makedirs(manager.path, exist_ok=True)
         with open(os.path.join(manager.path, "all_experiments"), "w") as f:
             f.write("#!/bin/bash\n")
             f.writelines(f"{d}/batch_submit\n" for d in experiment_dirs)
@@ -273,22 +274,16 @@ class TestRambleManager(unittest.TestCase):
         """
 
         manager = RambleManager(self.tmp_dir, "ws1", self.mock_run)
-        mock_scheduler = mock.Mock(submits_directly=False)
-        mock_scheduler.name = "mock_scheduler"
-        mock_scheduler.get_extra_env.return_value = {}
-        mock_scheduler.extract_job_id.return_value = "123"
-        manager._scheduler = mock_scheduler
+        manager._scheduler = SlurmScheduler()
         self._write_all_experiments(
             manager, ["/tmp/workspace/experiments/exp1"]
         )
 
         with (
-            mock.patch(
-                "chs.ramble_manager.get_scheduler", return_value=mock_scheduler
-            ),
             mock.patch.object(
-                manager, "_update_registry"
-            ) as mock_update_registry,
+                manager._scheduler, "extract_job_id", return_value="123"
+            ) as extract,
+            mock.patch.object(manager, "_update_registry") as registry,
         ):
             job_ids = manager.execute_experiments()
 
@@ -307,11 +302,9 @@ class TestRambleManager(unittest.TestCase):
         )
         self.assertIsNone(kwargs.get("env"))
 
-        mock_scheduler.extract_job_id.assert_called_with(
-            "/tmp/workspace/experiments/exp1"
-        )
+        extract.assert_called_once_with("/tmp/workspace/experiments/exp1")
         self.assertEqual(job_ids, ["123"])
-        mock_update_registry.assert_called_once_with(
+        registry.assert_called_once_with(
             {"123": "/tmp/workspace/experiments/exp1"}, tier=1
         )
 
@@ -323,41 +316,25 @@ class TestRambleManager(unittest.TestCase):
     def test_execute_experiments_skips_scaffolding(self):
         """Test execute_experiments skips registering scaffolding 'chs' app."""
         manager = RambleManager(self.tmp_dir, "ws1", self.mock_run)
-        mock_scheduler = mock.Mock(submits_directly=False)
-        mock_scheduler.name = "mock_scheduler"
-        mock_scheduler.get_extra_env.return_value = {}
-        mock_scheduler.extract_job_id.return_value = "123"
-        manager._scheduler = mock_scheduler
+        manager._scheduler = SlurmScheduler()
+        smi = "/tmp/workspace/experiments/nvidia-smi/local/nvidia-smi"
         self._write_all_experiments(
-            manager,
-            [
-                "/tmp/workspace/experiments/chs/cluster_health/chs",
-                "/tmp/workspace/experiments/nvidia-smi/local/nvidia-smi",
-            ],
+            manager, ["/tmp/workspace/experiments/chs/cluster_health/chs", smi]
         )
 
         with (
-            mock.patch(
-                "chs.ramble_manager.get_scheduler", return_value=mock_scheduler
-            ),
             mock.patch.object(
-                manager, "_update_registry"
-            ) as mock_update_registry,
+                manager._scheduler,
+                "extract_job_id",
+                return_value="nvidia-smi-id",
+            ) as extract,
+            mock.patch.object(manager, "_update_registry") as registry,
         ):
-            mock_scheduler.extract_job_id.side_effect = lambda path: (
-                "nvidia-smi-id" if "nvidia-smi" in path else "chs-id"
-            )
             job_ids = manager.execute_experiments()
 
+        extract.assert_called_once_with(smi)
         self.assertEqual(job_ids, ["nvidia-smi-id"])
-        mock_update_registry.assert_called_once_with(
-            {
-                "nvidia-smi-id": (
-                    "/tmp/workspace/experiments/nvidia-smi/local/nvidia-smi"
-                )
-            },
-            tier=1,
-        )
+        registry.assert_called_once_with({"nvidia-smi-id": smi}, tier=1)
 
     def test_execute_experiments_submits_directly_in_suite_order(self):
         """Test direct submission gets test experiments in script order."""
@@ -378,6 +355,7 @@ class TestRambleManager(unittest.TestCase):
             os.makedirs(experiment_dir)
         self._write_all_experiments(manager, script_order)
         mock_scheduler = mock.Mock(submits_directly=True)
+        mock_scheduler.uses_custom_submission.return_value = True
         mock_scheduler.submit_experiments.side_effect = lambda dirs: {
             f"job-{os.path.basename(d)}": d for d in dirs
         }
@@ -392,6 +370,9 @@ class TestRambleManager(unittest.TestCase):
             ):
                 job_ids = manager.execute_experiments()
 
+            mock_scheduler.uses_custom_submission.assert_called_once_with(
+                manager.path
+            )
             mock_scheduler.submit_experiments.assert_called_once_with(
                 [smi_dir, dcgm_dir, gemm_dir]
             )
@@ -550,6 +531,10 @@ class TestRambleManager(unittest.TestCase):
                         output_path = manager.generate_boh(results_json_path)
 
                         self.assertEqual(output_path, f"{self.tmp_dir}/ws1")
+                        sync_meta = manager._scheduler.sync_run_metadata
+                        sync_meta.assert_called_once_with(
+                            self.mock_app_data, "ws1", f"{self.tmp_dir}/ws1"
+                        )
                         mock_boh_gen.assert_called_once_with(
                             results_json_path,
                             base_log_dir=f"{self.tmp_dir}/ws1",
@@ -713,8 +698,8 @@ mycriteria:
         mock_rmtree = self.enterContext(
             mock.patch("chs.ramble_manager.shutil.rmtree")
         )
-        mock_glob.side_effect = (
-            lambda pat: [mock_archive_file] if "tar.gz" in pat else []
+        mock_glob.side_effect = lambda pat: (
+            [mock_archive_file] if "tar.gz" in pat else []
         )
 
         with mock.patch.object(manager, "_execute_ramble_command") as mock_exec:
@@ -736,6 +721,8 @@ mycriteria:
                     "internal.log",
                     "--archive-pattern",
                     "debug.txt",
+                    "--archive-pattern",
+                    "slices/*",
                 ],
                 capture_output=True,
                 error_context="Failed to archive workspace",
@@ -1121,6 +1108,32 @@ mycriteria:
         self.mock_app_data.update_run.assert_called_once_with(
             "ws1", {"export_logs_dir": "/ws"}
         )
+
+    def test_execute_experiments_reuses_configured_scheduler(self):
+        manager = RambleManager(self.tmp_dir, "ws1", self.mock_run, "r1")
+        exp_dir = pathlib.Path(manager.path, "experiments/tpu-info/w/info-0")
+        exp_dir.mkdir(parents=True)
+        self._write_all_experiments(manager, [exp_dir])
+        manager._scheduler = SlurmScheduler()
+        config = pathlib.Path(manager.path, "configs")
+        config.mkdir()
+        write_inventory(str(config), {"tpu_slice_jobs": {"slice-0": {}}})
+        self.mock_app_data.get_run.return_value = {"scheduler": "slurm"}
+        job_id = "301:tpu-info/w/info-0"
+        log = exp_dir / "info-0.out"
+
+        def submit(dirs):
+            self.assertTrue(log.read_text().startswith("Submitted info-0 at "))
+            log.write_text("test output")
+            return {job_id: dirs[0]}
+
+        with mock.patch.object(
+            manager._scheduler, "submit_experiments", side_effect=submit
+        ):
+            self.assertEqual(manager.execute_experiments(), [job_id])
+
+        self.assertEqual(log.read_text(), "test output")
+        self.mock_run.assert_not_called()
 
 
 if __name__ == "__main__":

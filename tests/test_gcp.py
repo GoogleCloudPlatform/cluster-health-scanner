@@ -19,6 +19,7 @@ from chs.utils.gcp import query_gce_instances_info
 from chs.exceptions import ChsSchedulerException
 from google.api_core.exceptions import GoogleAPICallError
 from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
+from google.cloud import compute_v1
 
 
 class TestGcpUtils(unittest.TestCase):
@@ -33,8 +34,9 @@ class TestGcpUtils(unittest.TestCase):
             "zones/us-central1-a/machineTypes/a3-megagpu-8g"
         )
         mock_instance1.id = 12345
-        mock_instance1.resource_status.physical_host_topology.block = ""
-        mock_instance1.resource_status.physical_host_topology.subblock = ""
+        mock_instance1.resource_status = compute_v1.ResourceStatus(
+            physical_host_topology={"block": "b", "subblock": "s", "host": "h"}
+        )
 
         mock_instances_in_zone = mock.MagicMock()
         mock_instances_in_zone.instances = [mock_instance1]
@@ -50,6 +52,7 @@ class TestGcpUtils(unittest.TestCase):
         self.assertEqual(result["node1"]["machine_type"], "a3-megagpu-8g")
         self.assertEqual(result["node1"]["instance_id"], "12345")
         self.assertEqual(result["node1"]["zone"], "us-central1-a")
+        self.assertNotIn("physical_host", result["node1"])
 
         # Verify batching (filter string)
         mock_client.aggregated_list.assert_called_once()
@@ -59,44 +62,30 @@ class TestGcpUtils(unittest.TestCase):
 
     @mock.patch("google.cloud.compute_v1.InstancesClient")
     def test_query_gce_instances_info_topology(self, mock_client_class):
-        mock_client = mock.MagicMock()
-        mock_client_class.return_value = mock_client
-
-        mock_instance1 = mock.MagicMock()
-        mock_instance1.name = "node1"
-        mock_instance1.machine_type = (
-            "zones/us-central1-a/machineTypes/ct6e-standard-4t"
-        )
-        mock_instance1.id = 99999
-        mock_instance1.resource_status.physical_host_topology.block = "block-a"
-        mock_instance1.resource_status.physical_host_topology.subblock = (
-            "subblock-b"
-        )
-
-        mock_instance2 = mock.MagicMock()
-        mock_instance2.name = "node2"
-        mock_instance2.machine_type = (
-            "zones/us-central1-a/machineTypes/ct6e-standard-4t"
-        )
-        mock_instance2.id = 88888
-        mock_instance2.resource_status = None
-
-        mock_instance3 = mock.MagicMock()
-        mock_instance3.name = "node3"
-        mock_instance3.machine_type = (
-            "zones/us-central1-a/machineTypes/ct6e-standard-4t"
-        )
-        mock_instance3.id = 77777
-        mock_instance3.resource_status.physical_host_topology = None
-
-        mock_instances_in_zone = mock.MagicMock()
-        mock_instances_in_zone.instances = [
-            mock_instance1,
-            mock_instance2,
-            mock_instance3,
+        machine_type = "zones/us-central1-a/machineTypes/ct6e-standard-4t"
+        topology = {"block": "block-a", "subblock": "subblock-b", "host": "h"}
+        instances = [
+            compute_v1.Instance(
+                name="node1",
+                machine_type=machine_type,
+                id=99999,
+                resource_status={
+                    "physical_host": "/cl1/rk2/host3",
+                    "physical_host_topology": topology,
+                },
+            ),
+            compute_v1.Instance(
+                name="node2", machine_type=machine_type, id=88888
+            ),
+            compute_v1.Instance(
+                name="node3",
+                machine_type=machine_type,
+                id=77777,
+                resource_status={"physical_host_topology": topology},
+            ),
         ]
-        mock_client.aggregated_list.return_value = [
-            ("zones/us-central1-a", mock_instances_in_zone)
+        mock_client_class.return_value.aggregated_list.return_value = [
+            ("zones/us-central1-a", mock.Mock(instances=instances))
         ]
 
         result = query_gce_instances_info(
@@ -111,6 +100,7 @@ class TestGcpUtils(unittest.TestCase):
                 "zone": "us-central1-a",
                 "block": "block-a",
                 "subblock": "subblock-b",
+                "physical_host": "/cl1/rk2/host3",
             },
         )
         self.assertEqual(
@@ -127,6 +117,9 @@ class TestGcpUtils(unittest.TestCase):
                 "machine_type": "ct6e-standard-4t",
                 "instance_id": "77777",
                 "zone": "us-central1-a",
+                "block": "block-a",
+                "subblock": "subblock-b",
+                "physical_host": "/block-a/subblock-b/h",
             },
         )
 
