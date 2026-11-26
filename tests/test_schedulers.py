@@ -411,10 +411,10 @@ class TestSlurmScheduler(unittest.TestCase):
         nodes = scheduler.get_nodes_under_test()
 
         self.assertEqual(nodes, ["node-1", "node-2"])
-        # The nodes are resolved, filtered to idle ones and checked against
-        # the jobs of other CHS runs.
-        self.assertEqual(mock_run.call_count, 4)
-        self.assertIn("scontrol", mock_run.call_args_list[0][0][0])
+        self.assertIn(
+            ["scontrol", "show", "hostname", "node-[1-2]"],
+            [call.args[0] for call in mock_run.call_args_list],
+        )
         self.assertIn("squeue", mock_run.call_args_list[-1][0][0])
 
     @mock.patch("subprocess.run")
@@ -429,8 +429,10 @@ class TestSlurmScheduler(unittest.TestCase):
         nodes = scheduler.get_nodes_under_test()
 
         self.assertEqual(nodes, ["node-1", "node-2"])
-        self.assertEqual(mock_run.call_count, 4)
-        self.assertIn("sinfo", mock_run.call_args_list[0][0][0])
+        self.assertIn(
+            ["sinfo", "-e", "-N", "-h", "-o", "%N", "-p", "p1"],
+            [call.args[0] for call in mock_run.call_args_list],
+        )
         self.assertIn("squeue", mock_run.call_args_list[-1][0][0])
 
     @mock.patch("builtins.open", new_callable=mock.mock_open, read_data="12345")

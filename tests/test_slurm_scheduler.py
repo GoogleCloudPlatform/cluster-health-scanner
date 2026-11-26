@@ -326,6 +326,8 @@ class FakeSlurm:
 
     def __call__(self, cmd, check=False, timeout=None):
         self.calls.append(cmd)
+        if cmd[:3] == ["sinfo", "-N", "-h"]:
+            return _completed()
         if cmd[:3] == ["sinfo", "-e", "-t"]:
             return _completed("".join(f"{node}\n" for node in self.idle))
         if cmd[0] == "squeue":
@@ -627,6 +629,36 @@ class TestSlurmNodesUnderTest(unittest.TestCase):
         self.enterContext(
             patch.object(self.scheduler, "_run_slurm_cmd", side_effect=fake)
         )
+
+    def test_unverified_slurm_nodes_cannot_run_as_tpus(self):
+        for output in (OSError("sinfo unavailable"), _completed("")):
+            for machine in (
+                "ct6e-standard-4t",
+                "tpu7x-standard-4t",
+                "a3-ultragpu-8g",
+            ):
+                scheduler = SlurmScheduler(nodes="n1")
+                info = {"n1": {"instance_id": "1", "machine_type": machine}}
+                with (
+                    self.subTest(output=output, machine=machine),
+                    patch.object(
+                        scheduler, "_run_slurm_cmd", side_effect=[output]
+                    ),
+                    patch.object(
+                        scheduler, "_get_instances_info", return_value=info
+                    ),
+                ):
+                    nodes = scheduler.resolve_raw_nodes()
+                    self.assertEqual(nodes, ["n1"])
+                    if machine == "a3-ultragpu-8g":
+                        self.assertEqual(
+                            scheduler.detect_nodes_hardware(nodes), [machine]
+                        )
+                    else:
+                        with self.assertRaisesRegex(
+                            ex.ChsSchedulerException, "TPU GRES"
+                        ):
+                            scheduler.detect_nodes_hardware(nodes)
 
     def test_skips_busy_nodes_and_nodes_targeted_by_other_runs(self):
         self._patch_slurm(

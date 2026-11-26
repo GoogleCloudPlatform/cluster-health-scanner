@@ -16,37 +16,51 @@
 
 import collections
 import concurrent.futures
+import functools
 import importlib.resources as pkg_resources
 import logging
 import os
 import re
 import subprocess
-import yaml
-import google.auth
-
-from chs.resources import normalize_machine_type
-
 from typing import Any
 
-
-from chs.schedulers.base import BaseScheduler
-from chs.utils.formatting import format_names
-from chs.utils.lifecycle import JobStatus
 import click
+import google.auth
+import yaml
 
 from chs import exceptions as ex
-from chs.constants import SLURM_CMD_TIMEOUT_SEC, SLURM_RUN_ID_COMMENT_PREFIX
+from chs.constants import (
+    SLURM_CMD_TIMEOUT_SEC,
+    SLURM_EMPTY_VALUES,
+    SLURM_RUN_ID_COMMENT_PREFIX,
+)
+from chs.resources import is_tpu, normalize_machine_type
+from chs.schedulers import slurm_dynamic, slurm_tpu
+from chs.schedulers.base import BaseScheduler, TpuSliceSummary
 from chs.testkit import context as testkit_context
+from chs.utils.formatting import (
+    format_names,
+    format_skip_reasons,
+    group_by_reason,
+)
+from chs.utils.lifecycle import JobStatus
 
 _MAX_CONCURRENT_API_REQUESTS = 10
 _MAX_CONCURRENT_HOSTLIST_EXPANSIONS = 10
-# squeue prints these, in any case, when a job has no requested or allocated
-# nodes.
-_EMPTY_HOSTLISTS = frozenset({"", "(null)", "n/a", "none"})
 
 _BENIGN_SCANCEL_ERROR = re.compile(
     r"already completing or completed|Invalid job id specified"
 )
+
+
+def _parse_slurm_config(output: str) -> dict[str, str]:
+    """Parses the `Key = Value` lines of `scontrol show config`."""
+    config = {}
+    for line in output.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip():
+            config[key.strip()] = value.strip()
+    return config
 
 
 def boolean_representer(dumper, data):
@@ -93,6 +107,7 @@ class SlurmScheduler(BaseScheduler):
         nodelists: str | None = None,
         partitions: str | None = None,
         nodepools: str | None = None,
+        layout: str | None = None,
     ):
         super().__init__()
 
@@ -106,38 +121,32 @@ class SlurmScheduler(BaseScheduler):
         self.nodes_arg = nodes
         self.nodelists_arg = nodelists
         self.partitions_arg = partitions
+        self.layout_arg = layout
         self._resolved_nodes: list[str] | None = None
         self._resolved_raw_nodes: list[str] | None = None
+        self._slurm_config: dict[str, str] | None = None
+        self._tpu_inventory: slurm_tpu.TpuSliceInventory | None = None
+        self._dynamic_partitions: dict[str, slurm_dynamic.DynamicPartition] = {}
+        self._dynamic_plan: list[slurm_tpu.TpuSlice] = []
+
+    _boots_dynamic_slices = False
 
     @property
     def name(self) -> str:
         return "slurm"
 
     def get_cluster_name(self) -> str | None:
-        """Retrieves cluster name from Slurm scontrol.
-
-        Failsafe: All subprocess execution queries are wrapped in strict timeout
-        blocks.
-        """
+        """Returns the Slurm cluster name, reusing the config if available."""
         try:
-            cmd = ["scontrol", "show", "config"]
-            res = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=5, check=False
+            name = self._read_slurm_config(timeout=5).get("ClusterName")
+            return (
+                name
+                if name and name.lower() not in SLURM_EMPTY_VALUES
+                else None
             )
-            if res.returncode == 0:
-                for line in res.stdout.splitlines():
-                    if "ClusterName" in line:
-                        parts = line.split("=")
-                        if len(parts) == 2:
-                            val = parts[1].strip()
-                            logger.debug(
-                                "Found cluster name from scontrol: %s", val
-                            )
-                            return val
-        except Exception as e:
+        except (OSError, subprocess.SubprocessError) as e:
             logger.debug("scontrol query failed: %s", e)
-
-        return None
+            return None
 
     def _run_srun(self, args: list[str], timeout: int = 60) -> str:
         """Runs a command via srun and returns filtered output."""
@@ -206,8 +215,11 @@ class SlurmScheduler(BaseScheduler):
             ) from e
 
     def resolve_raw_nodes(self) -> list[str]:
+        """Resolves targeted nodes from CLI args and discovers TPU slices."""
         if self._resolved_raw_nodes is not None:
             return self._resolved_raw_nodes
+
+        self.node_skip_reasons = {}
 
         if (
             bool(self.nodes_arg)
@@ -256,16 +268,219 @@ class SlurmScheduler(BaseScheduler):
                     f"Failed to get raw nodes: {e}"
                 ) from e
 
-        self._resolved_raw_nodes = raw_nodes
+        raw_nodes = list(dict.fromkeys(raw_nodes))
+        self._resolved_raw_nodes = self._select_tpu_nodes(raw_nodes)
         return self._resolved_raw_nodes
+
+    def _slurm_stdout(self, cmd: list[str]) -> str:
+        return self._run_slurm_cmd(cmd, check=True).stdout
+
+    def _read_slurm_config(
+        self, timeout: int = SLURM_CMD_TIMEOUT_SEC
+    ) -> dict[str, str]:
+        """Returns `scontrol show config`, read once per scheduler."""
+        if self._slurm_config is None:
+            self._slurm_config = _parse_slurm_config(
+                self._run_slurm_cmd(
+                    ["scontrol", "show", "config"], check=True, timeout=timeout
+                ).stdout
+            )
+        return self._slurm_config
+
+    def _requested_partitions(self) -> list[str]:
+        return [
+            p.strip()
+            for p in (self.partitions_arg or "").split(",")
+            if p.strip()
+        ]
+
+    def _record_skips(self, reasons: dict[str, str]) -> None:
+        self.node_skip_reasons.update(reasons)
+        for reason, count, names in group_by_reason(reasons):
+            logger.warning("Skipping %d node(s), %s: %s", count, reason, names)
+
+    def _find_targeted_nodes(self, nodes: list[str]) -> dict[str, str]:
+        """Records the first competing run per node, in run ID order."""
+        skipped: dict[str, str] = {}
+        for run_id, run_nodes in sorted(
+            self.find_runs_targeting_nodes(nodes).items()
+        ):
+            for node in run_nodes:
+                skipped.setdefault(node, f"targeted by CHS run '{run_id}'")
+        return skipped
+
+    def _select_tpu_nodes(self, raw_nodes: list[str]) -> list[str]:
+        """Filters raw_nodes to testable TPU nodes and plans slices."""
+        if not raw_nodes:
+            return raw_nodes
+        try:
+            nodes = slurm_tpu.list_nodes(self._slurm_stdout)
+        except (OSError, subprocess.SubprocessError) as e:
+            if self.layout_arg:
+                raise ex.ChsSchedulerException(
+                    "Could not list the GRES of the Slurm nodes to validate "
+                    f"--layout: {ex.format_subprocess_error(e)}"
+                ) from e
+            logger.warning(
+                "Could not list the GRES of the Slurm nodes, so TPU nodes "
+                "are not detected: %s",
+                ex.format_subprocess_error(e),
+            )
+            return raw_nodes
+        tpu_nodes = [n for n in raw_nodes if n in nodes and nodes[n].is_tpu]
+        if not tpu_nodes:
+            if self.layout_arg:
+                raise ex.ChsValidationError(
+                    "--layout applies to TPU slices, and the targeted nodes "
+                    "have no TPUs."
+                )
+            return raw_nodes
+
+        named_flag = (
+            "--nodes"
+            if self.nodes_arg
+            else ("--nodelists" if self.nodelists_arg else "")
+        )
+
+        @functools.cache
+        def read_partitions() -> dict[str, slurm_tpu.SlurmPartition]:
+            return slurm_tpu.parse_partitions(
+                self._slurm_stdout(["scontrol", "show", "partition", "-o"])
+            )
+
+        requested = self._requested_partitions()
+        try:
+            slurm_cfg = self._read_slurm_config()
+            slurm_tpu.check_tpu_support(slurm_cfg)
+            if self._boots_dynamic_slices:
+                plan = slurm_dynamic.plan_dynamic_slices(
+                    nodes,
+                    raw_nodes,
+                    requested=requested,
+                    named_flag=named_flag,
+                    layout=self.layout_arg,
+                    read_partitions=read_partitions,
+                    slurm_config=slurm_cfg,
+                    find_targeted_nodes=self._find_targeted_nodes,
+                )
+                if plan is not None:
+                    self._dynamic_partitions = plan.partitions
+                    self._dynamic_plan = plan.slices
+                    self._tpu_inventory = plan.inventory
+                    self._record_skips(plan.skip_reasons)
+                    return plan.selected_nodes
+            if self.layout_arg:
+                if not self._boots_dynamic_slices and any(
+                    nodes[n].is_dynamic_tpu for n in tpu_nodes
+                ):
+                    raise ex.ChsValidationError(
+                        "Dynamic TPU slices are not enabled yet."
+                    )
+                raise ex.ChsValidationError(
+                    "--layout is only supported for dynamic TPU partitions; "
+                    "static TPU slice shapes are fixed."
+                )
+            inventory = slurm_tpu.discover(
+                self._slurm_stdout,
+                self._expand_hostlists,
+                nodes,
+                tpu_nodes,
+                requested,
+                read_partitions=read_partitions,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            raise ex.ChsSchedulerException(
+                "Failed to discover the TPU slices of the Slurm cluster: "
+                f"{ex.format_subprocess_error(e)}"
+            ) from e
+        selected, reasons = slurm_tpu.select_static_nodes(
+            nodes,
+            raw_nodes,
+            inventory,
+        )
+        self._tpu_inventory = inventory
+        self._record_skips(reasons)
+        if not any(n in nodes and nodes[n].is_tpu for n in selected):
+            self._tpu_inventory = None
+        if not selected:
+            detail = format_skip_reasons(reasons)
+            suffix = f" Skipped {detail}" if detail else ""
+            raise ex.NoNodesProvidedException(
+                f"No targeted TPU node can be tested.{suffix}"
+            )
+        return selected
+
+    def detect_nodes_hardware(self, nodes: list[str]) -> list[str]:
+        """Detects machine types; dynamic slices resolve type from GRES."""
+        if self._dynamic_partitions and nodes:
+            planned = {n for p in self._dynamic_plan for n in p.nodes}
+            if planned.issuperset(nodes):
+                if self.project_id is None:
+                    try:
+                        self.project_id = self._resolve_project_id()
+                    except ex.ChsSchedulerException as e:
+                        logger.debug(
+                            "Could not resolve project ID for dynamic TPU "
+                            "nodes: %s",
+                            e,
+                        )
+                return [
+                    next(iter(self._dynamic_partitions.values())).machine_type
+                ]
+        machine_types = super().detect_nodes_hardware(nodes)
+        if len(machine_types) == 1 and is_tpu(machine_types[0]):
+            inventory = self._tpu_inventory
+            if inventory is None or any(
+                n not in inventory.node_partitions for n in nodes
+            ):
+                raise ex.ChsSchedulerException(
+                    "Cannot verify the Slurm slice for every TPU node. "
+                    "Check sinfo and the TPU GRES configuration."
+                )
+        return machine_types
+
+    def _complete_slices(self, nodes: list[str]) -> list[slurm_tpu.TpuSlice]:
+        if self._tpu_inventory is None:
+            return []
+        tested = set(nodes)
+        return [
+            tpu_slice
+            for _, tpu_slice in sorted(self._tpu_inventory.slices.items())
+            if tested.issuperset(tpu_slice.nodes)
+        ]
+
+    def _tpu_inventory_variables(self, nodes: list[str]) -> dict[str, Any]:
+        """Returns complete TPU slices for the workspace inventory."""
+        if self._tpu_inventory is None:
+            return {}
+        slices = self._complete_slices(nodes)
+        return {
+            "tpu_slices": {s.name: list(s.nodes) for s in slices},
+            "tpu_slice_topologies": {s.name: s.topology for s in slices},
+        }
+
+    def get_tpu_slice_summary(self, nodes: list[str]) -> TpuSliceSummary | None:
+        """Counts the complete TPU slices of nodes per topology."""
+        topologies = collections.Counter(
+            s.topology for s in self._complete_slices(nodes)
+        )
+        if not topologies:
+            return None
+        return TpuSliceSummary(
+            slice_type="dynamic" if self._dynamic_plan else "static",
+            topologies=dict(sorted(topologies.items())),
+            nodepool_count=None,
+        )
 
     def get_nodes_under_test(self) -> list[str]:
         """Returns idle nodes not targeted by other CHS runs."""
         if self._resolved_nodes is not None:
             return self._resolved_nodes
 
-        self.node_skip_reasons = {}
         raw_nodes = self.resolve_raw_nodes()
+        if self._dynamic_plan:
+            self._resolved_nodes = raw_nodes
+            return raw_nodes
         if not raw_nodes:
             self._resolved_nodes = []
             return []
@@ -316,6 +531,11 @@ class SlurmScheduler(BaseScheduler):
             for node in raw_nodes
             if node in idle_nodes and node not in targeted_nodes
         ]
+        if self._tpu_inventory is not None:
+            valid_nodes, dropped = slurm_tpu.apply_slice_completeness(
+                self._tpu_inventory, valid_nodes
+            )
+            self._record_skips(dropped)
         self._resolved_nodes = valid_nodes
         return self._resolved_nodes
 
@@ -448,14 +668,15 @@ class SlurmScheduler(BaseScheduler):
             with open(p, "r") as f:
                 config = yaml.safe_load(f)
 
-        tcp_interfaces = self._discover_network_interfaces()
-        if not tcp_interfaces:
-            raise ex.NetworkDiscoveryException(
-                "Network discovery failed on Slurm. "
-                "Could not identify required TCP interfaces."
-            )
-
-        tcp_interfaces_str = ",".join(tcp_interfaces)
+        tcp_interfaces_str = ""
+        if not is_tpu(machine_type):
+            tcp_interfaces = self._discover_network_interfaces()
+            if not tcp_interfaces:
+                raise ex.NetworkDiscoveryException(
+                    "Network discovery failed on Slurm. "
+                    "Could not identify required TCP interfaces."
+                )
+            tcp_interfaces_str = ",".join(tcp_interfaces)
 
         images_dir_value = images_dir or "{workload_input_dir}"
 
@@ -477,10 +698,15 @@ class SlurmScheduler(BaseScheduler):
 
         logger.debug("Configuration: %r", config)
 
-        self._write_topology_json(workspace_config_dir)
+        if not self._dynamic_plan:
+            self._write_topology_json(workspace_config_dir)
 
         testkit_context.write_inventory(
-            workspace_config_dir, {"nodes": nodes or []}
+            workspace_config_dir,
+            {
+                "nodes": nodes,
+                **self._tpu_inventory_variables(nodes),
+            },
         )
 
         with open(os.path.join(workspace_config_dir, "ramble.yaml"), "w") as f:
@@ -695,7 +921,7 @@ class SlurmScheduler(BaseScheduler):
             run_hostlists.extend(
                 (run_id, hostlist)
                 for hostlist in (requested.strip(), allocated.strip())
-                if hostlist.lower() not in _EMPTY_HOSTLISTS
+                if hostlist.lower() not in SLURM_EMPTY_VALUES
             )
         return run_hostlists
 
@@ -721,17 +947,12 @@ class SlurmScheduler(BaseScheduler):
     def _jobs_are_private(self) -> bool:
         """Returns whether Slurm hides other users' jobs (PrivateData=jobs)."""
         try:
-            result = self._run_slurm_cmd(
-                ["scontrol", "show", "config"], check=True
-            )
+            config = self._read_slurm_config()
         except (OSError, subprocess.SubprocessError) as e:
             logger.debug("Could not read the Slurm PrivateData setting: %s", e)
             return False
-        for line in result.stdout.splitlines():
-            key, _, value = line.partition("=")
-            if key.strip() == "PrivateData":
-                return "jobs" in re.split(r"[,\s]+", value.strip().lower())
-        return False
+        value = config.get("PrivateData", "")
+        return "jobs" in re.split(r"[,\s]+", value.lower())
 
     def cancel_run(self, run_id: str) -> bool:
         """Cancels the visible jobs whose comment stamps run_id.

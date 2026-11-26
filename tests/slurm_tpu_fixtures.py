@@ -21,6 +21,31 @@ The topology YAML holds the `topology/tree` default, a `topology/block`
 section with all nodes, and `tpu-block-topo` with one block per static slice.
 """
 
+import re
+import subprocess
+import textwrap
+
+SLURM_CONFIG_TPU = textwrap.dedent(
+    """\
+    Configuration data as of 2026-11-20T10:00:00
+    ClusterName             = v6e
+    CliFilterPlugins        = tpu
+    GresTypes               = gpu,tpu
+    JobSubmitPlugins        = tpu
+    PrivateData             = none
+    SlurmctldParameters     = enable_async_reply
+    """
+)
+
+SLURM_CONFIG_NO_TPU_PLUGIN = textwrap.dedent(
+    """\
+    Configuration data as of 2026-11-20T10:00:00
+    ClusterName             = v6e
+    GresTypes               = gpu
+    JobSubmitPlugins        = (null)
+    """
+)
+
 TREE = "topology/tree"
 TPU_BLOCKS = "tpu-block-topo"
 
@@ -101,6 +126,22 @@ def sinfo_line(node, partition, state, features, gres):
     return f"{node}|{partition}|{state}|{features}|{gres}"
 
 
+def expand_hostlist(expr):
+    """Expands `prefix-[0-3]`, `prefix-[0,2]` and comma-separated names."""
+    names = []
+    for part in re.findall(r"[^,\[]+(?:\[[^\]]*\])?", expr):
+        match = re.fullmatch(r"(.*)\[(.*)\]", part)
+        if not match:
+            names.append(part)
+            continue
+        prefix, ranges = match.groups()
+        for item in ranges.split(","):
+            low, _, high = item.partition("-")
+            for i in range(int(low), int(high or low) + 1):
+                names.append(f"{prefix}{i}")
+    return names
+
+
 def _v6e_sinfo():
     lines = []
     for i in range(4):
@@ -137,16 +178,23 @@ def _v6e_sinfo():
 
 
 V6E_SINFO = _v6e_sinfo()
-V6E_PARTITIONS = "\n".join(
-    [
-        partition_line("v6e", "v6e-v6enodeset-[0-3]", TPU_BLOCKS, default=True),
-        partition_line("v6e-small", "v6e-v6esmall-[0-1]", TPU_BLOCKS),
-        partition_line(
-            "v6e-all", "v6e-v6enodeset-[0-3],v6e-v6esmall-[0-1]", TPU_BLOCKS
-        ),
-        partition_line("v6e-dyn", "v6e-v6edyn-[0-1]", TREE, dynamic=True),
-        partition_line("debug", "v6e-debugnodeset-[0-1]", TREE),
-    ]
+V6E_PARTITIONS = (
+    "\n".join(
+        [
+            partition_line(
+                "v6e", "v6e-v6enodeset-[0-3]", TPU_BLOCKS, default=True
+            ),
+            partition_line("v6e-small", "v6e-v6esmall-[0-1]", TPU_BLOCKS),
+            partition_line(
+                "v6e-all",
+                "v6e-v6enodeset-[0-3],v6e-v6esmall-[0-1]",
+                TPU_BLOCKS,
+            ),
+            partition_line("v6e-dyn", "v6e-v6edyn-[0-1]", TREE, dynamic=True),
+            partition_line("debug", "v6e-debugnodeset-[0-1]", TREE),
+        ]
+    )
+    + "\n"
 )
 V6E_TPU_BLOCKS = [
     ("v6enodeset-0", "v6e-v6enodeset-[0-1]"),
@@ -159,6 +207,9 @@ V6E_HOSTLIST = (
     "v6e-v6esmall-[0-1]"
 )
 V6E_TOPOCONF = topoconf(V6E_TPU_BLOCKS, [("slurm-root-1a2b3c4", V6E_HOSTLIST)])
+V6E_STATIC_NODES = [f"v6e-v6enodeset-{i}" for i in range(4)] + [
+    f"v6e-v6esmall-{i}" for i in range(2)
+]
 
 
 def _tpu7x_sinfo():
@@ -186,7 +237,98 @@ def _tpu7x_sinfo():
 
 
 TPU7X_SINFO = _tpu7x_sinfo()
+TPU7X_PARTITIONS = (
+    "\n".join(
+        [
+            partition_line(
+                "tpu", "tpu7x-tpunodeset-[0-3]", TPU_BLOCKS, default=True
+            ),
+            partition_line(
+                "tpu-dyn", "tpu7x-tpudynnodeset-[0-3]", TREE, dynamic=True
+            ),
+        ]
+    )
+    + "\n"
+)
+TPU7X_TOPOCONF = topoconf(
+    [
+        ("tpunodeset-0", "tpu7x-tpunodeset-[0-1]"),
+        ("tpunodeset-1", "tpu7x-tpunodeset-[2-3]"),
+    ],
+    [
+        (
+            "slurm-root-5d6e7f8",
+            "tpu7x-tpudynnodeset-[0-3],tpu7x-tpunodeset-[0-3]",
+        )
+    ],
+)
+
 GPU_SINFO = (
     "a3u-a3unodeset-0|a3u*|idle|(null)|gpu:8(S:0-1)\n"
     "a3u-a3unodeset-1|a3u*|idle|(null)|gpu:8(S:0-1)\n"
 )
+
+
+def _completed(stdout=""):
+    return subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout)
+
+
+class FakeTpuSlurm:
+    """Answers the Slurm CLI calls of a fake TPU cluster.
+
+    Mirrors SlurmScheduler._run_slurm_cmd(cmd, check, timeout).
+    """
+
+    def __init__(
+        self,
+        sinfo=V6E_SINFO,
+        partitions=V6E_PARTITIONS,
+        topology=V6E_TOPOCONF,
+        config=SLURM_CONFIG_TPU,
+        idle=None,
+    ):
+        self.sinfo = sinfo
+        self.partitions = partitions
+        self.topology = topology
+        self.config = config
+        nodes = [line.split("|")[0] for line in sinfo.splitlines() if line]
+        self.all_nodes = list(dict.fromkeys(nodes))
+        self.idle = self.all_nodes if idle is None else idle
+        self.calls = []
+
+    def __call__(self, cmd, check=False, timeout=None):
+        self.calls.append(cmd)
+        if cmd[:3] == ["sinfo", "-N", "-h"]:
+            return _completed(self.sinfo)
+        if cmd[:3] == ["sinfo", "-e", "-t"]:
+            return _completed("".join(f"{n}\n" for n in self.idle))
+        if cmd[:2] == ["sinfo", "-e"]:
+            if "-p" in cmd:
+                wanted = set(cmd[cmd.index("-p") + 1].split(","))
+                nodes = [
+                    line.split("|")[0]
+                    for line in self.sinfo.splitlines()
+                    if line and line.split("|")[1].rstrip("*") in wanted
+                ]
+                nodes = list(dict.fromkeys(nodes))
+            else:
+                nodes = self.all_nodes
+            return _completed("".join(f"{n}\n" for n in nodes))
+        if cmd[:4] == ["scontrol", "show", "partition", "-o"]:
+            return _completed(self.partitions)
+        if cmd[:3] == ["scontrol", "show", "topoconf"]:
+            return _completed(self.topology)
+        if cmd[:3] == ["scontrol", "show", "config"]:
+            return _completed(self.config)
+        if cmd[:3] == ["scontrol", "show", "hostnames"]:
+            return _completed("\n".join(expand_hostlist(cmd[3])) + "\n")
+        if cmd[0] == "squeue":
+            return _completed("")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    def commands(self, *prefix):
+        return [cmd for cmd in self.calls if cmd[: len(prefix)] == list(prefix)]
+
+    def stdout(self, cmd):
+        """Mirrors SlurmScheduler._slurm_stdout."""
+        return self(cmd).stdout

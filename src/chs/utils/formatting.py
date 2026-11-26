@@ -14,7 +14,10 @@
 
 """Formatting utilities for CHS."""
 
+import collections
 import datetime
+
+MAX_NAMES_SHOWN = 10
 
 
 def format_relative_time(timestamp_iso: str) -> str:
@@ -67,6 +70,26 @@ def format_names(names: list[str], max_display: int = 3) -> str:
     if hidden <= 0:
         return shown
     return f"{shown} and {hidden} {'other' if hidden == 1 else 'others'}"
+
+
+def group_by_reason(
+    reasons: dict[str, str], max_display: int = MAX_NAMES_SHOWN
+) -> list[tuple[str, int, str]]:
+    """Returns (reason, count, abbreviated names) sorted by reason."""
+    grouped: dict[str, list[str]] = collections.defaultdict(list)
+    for name, reason in reasons.items():
+        grouped[reason].append(name)
+    return [
+        (reason, len(names), format_names(sorted(names), max_display))
+        for reason, names in sorted(grouped.items())
+    ]
+
+
+def format_skip_reasons(reasons: dict[str, str]) -> str:
+    """Summarizes skipped nodes for discovery and idle-node errors."""
+    return "; ".join(
+        f"{names}: {reason}" for reason, _, names in group_by_reason(reasons)
+    )
 
 
 def format_storage_path(storage_dict: dict | None) -> str:

@@ -20,6 +20,7 @@ variables:
   n_ranks: '{processes_per_node}*{n_nodes}'
   processes_per_node: 1
   tpu_chips_per_node: 4
+  tpu_dimensions: 2
 kubernetes:
   variables:
     container_resources_yaml: |
