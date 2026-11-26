@@ -45,6 +45,32 @@ class JobStatusTest(unittest.TestCase):
     def test_from_string_falls_back_to_unknown(self):
         self.assertEqual(JobStatus.from_string("BOOT_FAIL"), "UNKNOWN")
 
+    def test_slurm_booting_and_requeued_jobs_are_pending(self):
+        for state in (
+            "CONFIGURING",
+            "REQUEUED",
+            "REQUEUE_FED",
+            "REQUEUE_HOLD",
+        ):
+            with self.subTest(state=state):
+                status = JobStatus.from_string(state)
+                self.assertEqual(status, "PENDING")
+                self.assertFalse(JobStatus.is_terminal(status))
+
+    def test_slurm_transitional_active_states_are_running(self):
+        for state in ("COMPLETING", "STAGE_OUT", "SIGNALING", "RESIZING"):
+            with self.subTest(state=state):
+                status = JobStatus.from_string(state)
+                self.assertEqual(status, "RUNNING")
+                self.assertFalse(JobStatus.is_terminal(status))
+
+    def test_slurm_failure_states_stay_terminal(self):
+        for state in ("NODE_FAIL", "BOOT_FAIL", "PREEMPTED", "FAILED"):
+            with self.subTest(state=state):
+                self.assertTrue(
+                    JobStatus.is_terminal(JobStatus.from_string(state))
+                )
+
     def test_is_terminal(self):
         terminal = {
             JobStatus.COMPLETED,

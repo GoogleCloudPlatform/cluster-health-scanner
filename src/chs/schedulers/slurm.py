@@ -495,15 +495,47 @@ class SlurmScheduler(BaseScheduler):
         )
 
     def get_job_statuses(self, job_ids: list[str]) -> dict[str, str]:
-        """Gets the status of the given jobs using sacct."""
+        """Gets job statuses from live squeue first, falling back to sacct."""
         if not job_ids:
             return {}
 
         statuses = {jid: JobStatus.UNKNOWN.value for jid in job_ids}
+        wanted = set(job_ids)
+        seen: set[str] = set()
+        squeue_cmd = [
+            "squeue",
+            "--all",
+            "--noheader",
+            "--format=%A|%T",
+        ]
+        try:
+            sq = self._run_slurm_cmd(squeue_cmd)
+            if sq.returncode == 0:
+                for line in sq.stdout.splitlines():
+                    if "|" in line:
+                        jid, state = line.split("|", 1)
+                        jid = jid.strip()
+                        tokens = state.strip().split()
+                        if jid in wanted and tokens:
+                            statuses[jid] = JobStatus.from_string(tokens[0])
+                            seen.add(jid)
+            else:
+                logger.debug(
+                    "squeue failed (rc=%d): %s; falling back to sacct.",
+                    sq.returncode,
+                    sq.stderr,
+                )
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.debug("squeue unavailable (%s); falling back to sacct.", e)
+
+        remaining = [jid for jid in job_ids if jid not in seen]
+        if not remaining:
+            return statuses
+
         cmd = [
             "sacct",
             "-j",
-            ",".join(job_ids),
+            ",".join(remaining),
             "--noheader",
             "--format=JobID,State",
             "-P",

@@ -36,18 +36,7 @@ class JobStatus(StrEnum):
 
         Fallback to UNKNOWN.
         """
-        mappings = {
-            cls.PENDING.value: ["PENDING"],
-            cls.RUNNING.value: ["RUNNING"],
-            cls.COMPLETED.value: ["COMPLETED"],
-            cls.TIMEOUT.value: ["TIMEOUT"],
-            cls.CANCELLED.value: ["CANCELLED"],
-            cls.DEADLINE.value: ["DEADLINE"],
-        }
-        for target_status, values in mappings.items():
-            if status.upper() in values:
-                return target_status
-        return cls.UNKNOWN.value
+        return _STATUS_LOOKUP.get(status.upper(), cls.UNKNOWN.value)
 
     @classmethod
     def is_terminal(cls, status: str) -> bool:
@@ -59,6 +48,24 @@ class JobStatus(StrEnum):
             cls.DEADLINE.value,
             cls.UNKNOWN.value,
         ]
+
+
+_STATUS_LOOKUP = {
+    "PENDING": JobStatus.PENDING.value,
+    "CONFIGURING": JobStatus.PENDING.value,
+    "REQUEUED": JobStatus.PENDING.value,
+    "REQUEUE_FED": JobStatus.PENDING.value,
+    "REQUEUE_HOLD": JobStatus.PENDING.value,
+    "RUNNING": JobStatus.RUNNING.value,
+    "COMPLETING": JobStatus.RUNNING.value,
+    "STAGE_OUT": JobStatus.RUNNING.value,
+    "SIGNALING": JobStatus.RUNNING.value,
+    "RESIZING": JobStatus.RUNNING.value,
+    "COMPLETED": JobStatus.COMPLETED.value,
+    "TIMEOUT": JobStatus.TIMEOUT.value,
+    "CANCELLED": JobStatus.CANCELLED.value,
+    "DEADLINE": JobStatus.DEADLINE.value,
+}
 
 
 class ReasonCode(StrEnum):

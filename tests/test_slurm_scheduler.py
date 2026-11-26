@@ -45,6 +45,102 @@ class TestSlurmScheduler(unittest.TestCase):
         self.assertEqual(statuses["125"], "UNKNOWN")
 
     @patch("subprocess.run")
+    def test_get_job_statuses_booting_jobs_keep_waiting(self, mock_run):
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout="201|CONFIGURING\n202|REQUEUED\n205|COMPLETING\n",
+            ),
+            subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout="203|NODE_FAIL\n204|CANCELLED by 1000\n",
+            ),
+        ]
+
+        statuses = self.scheduler.get_job_statuses(
+            ["201", "202", "203", "204", "205"]
+        )
+
+        self.assertEqual(
+            statuses,
+            {
+                "201": "PENDING",
+                "202": "PENDING",
+                "203": "UNKNOWN",
+                "204": "CANCELLED",
+                "205": "RUNNING",
+            },
+        )
+
+    @patch("subprocess.run")
+    def test_get_job_statuses_squeue_only_when_all_resolved(self, mock_run):
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout="401|RUNNING\n402|CONFIGURING\n",
+        )
+
+        statuses = self.scheduler.get_job_statuses(["401", "402"])
+
+        self.assertEqual(statuses, {"401": "RUNNING", "402": "PENDING"})
+        self.assertEqual(mock_run.call_count, 1)
+
+    @patch("subprocess.run")
+    def test_get_job_statuses_squeue_failure_falls_back_to_sacct(
+        self, mock_run
+    ):
+        for squeue_outcome in (
+            subprocess.TimeoutExpired(cmd=["squeue"], timeout=10),
+            subprocess.CompletedProcess(
+                args=[], returncode=1, stdout="", stderr="slurm_load_jobs error"
+            ),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout="501|\n"),
+        ):
+            mock_run.reset_mock()
+            mock_run.side_effect = [
+                squeue_outcome,
+                subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout="501|COMPLETED\n"
+                ),
+            ]
+            with self.subTest(outcome=type(squeue_outcome).__name__):
+                statuses = self.scheduler.get_job_statuses(["501"])
+                self.assertEqual(statuses, {"501": "COMPLETED"})
+                self.assertEqual(mock_run.call_count, 2)
+
+    @patch("subprocess.run")
+    def test_get_job_statuses_prefers_squeue_over_lagging_sacct(self, mock_run):
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout="301|REQUEUED\n302|CONFIGURING\n999|RUNNING\n",
+            ),
+            subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout="303|NODE_FAIL\n304|COMPLETED\n",
+            ),
+        ]
+
+        statuses = self.scheduler.get_job_statuses(["301", "302", "303", "304"])
+
+        self.assertEqual(
+            statuses,
+            {
+                "301": "PENDING",
+                "302": "PENDING",
+                "303": "UNKNOWN",
+                "304": "COMPLETED",
+            },
+        )
+        sacct_cmd = mock_run.call_args_list[1].args[0]
+        self.assertEqual(sacct_cmd[0], "sacct")
+        self.assertEqual(sacct_cmd[2], "303,304")
+
+    @patch("subprocess.run")
     def test_get_job_statuses_command_not_found(self, mock_run):
         mock_run.side_effect = FileNotFoundError
 
