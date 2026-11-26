@@ -16,6 +16,7 @@
 schedulers:
 - standalone
 - kubernetes
+- slurm
 variables:
   n_ranks: '{processes_per_node}*{n_nodes}'
   processes_per_node: 1
@@ -40,3 +41,16 @@ kubernetes:
 slurm:
   variables:
     tpu_gres_type: v6e
+    container_name: '{chs_container_name}'
+    container_uri: '{chs_container_uri}'
+    srun_args: >-
+      -n {n_ranks} --cpu-bind=none --wait=60 --kill-on-bad-exit=1
+      --container-image={container_path}
+      --container-mounts=/dev/vfio:/dev/vfio,{experiment_run_dir}:{experiment_run_dir}
+      --container-workdir={experiment_run_dir} --container-writable
+    tpu_run_wrapper: >-
+      bash chs_tpu_srun.sh {srun_args} /bin/bash -c 'export
+      MY_NODE_NAME=$SLURMD_NODENAME
+      PATH=/opt/venv/bin:$PATH; echo "CHS_POD_NODE:$SLURMD_NODENAME";
+      bash chs_tpu_device_check.sh {tpu_vfio_devices_per_node} && exec "$@"'
+      chs-tpu-task

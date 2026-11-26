@@ -343,6 +343,7 @@ def plan_layout(
                     topology=topology,
                     partition=partition.name,
                     tpu_type=tpu_type,
+                    nodeset=nodeset.name,
                 )
             )
     if not plans:
@@ -865,11 +866,137 @@ os.replace(tmp, os.path.join(nodes_dir, f"{node}.json"))
 """
 
 
+_ACCELERATOR_IDS_PYTHON = """\
+import json, os, pathlib, re, socket, sys, time
+_VALID_ID = re.compile(r"[A-Za-z0-9_-]{28,}")
+_METHOD = "/libtpu.tpunetd.VBARControl/GetHostMetrics"
+
+def _read_varint(buf, i):
+    val = shift = 0
+    n = len(buf)
+    while i < n:
+        b = buf[i]
+        i += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, i
+        shift += 7
+        if shift >= 64:
+            raise ValueError("varint too long")
+    raise ValueError("truncated varint")
+
+def _iter_fields(buf):
+    i, n = 0, len(buf)
+    while i < n:
+        tag, i = _read_varint(buf, i)
+        field_no, wire = tag >> 3, tag & 7
+        if field_no == 0:
+            raise ValueError("invalid field number")
+        if wire == 0:
+            _, i = _read_varint(buf, i)
+            yield field_no, wire, None
+        elif wire in (1, 5):
+            end = i + (8 if wire == 1 else 4)
+            if end > n:
+                raise ValueError("truncated fixed field")
+            yield field_no, wire, buf[i:end]
+            i = end
+        elif wire == 2:
+            length, i = _read_varint(buf, i)
+            end = i + length
+            if end > n:
+                raise ValueError("truncated length-delimited field")
+            yield field_no, wire, buf[i:end]
+            i = end
+        else:
+            raise ValueError(f"unsupported wire type {wire}")
+
+def _decode_chip_ids(raw):
+    ids = []
+    for f1, w1, entry in _iter_fields(raw):
+        if f1 != 1 or w1 != 2:
+            continue
+        chip = ""
+        for f2, w2, val in _iter_fields(entry):
+            if f2 == 3 and w2 == 2:
+                chip = val.decode("utf-8", "strict").strip()
+        ids.append(chip)
+    return ids
+
+def _valid_chip_ids(ids):
+    if not ids:
+        return []
+    if any(not _VALID_ID.fullmatch(x) or x.isdigit() for x in ids):
+        return []
+    return sorted(set(ids))
+
+def _fetch_accelerator_ids(
+    target="localhost:8353", budget_sec=20.0, rpc_timeout=3.0
+):
+    try:
+        import grpc
+    except ImportError:
+        return []
+    retryable = {
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.DATA_LOSS,
+        grpc.StatusCode.DEADLINE_EXCEEDED,
+    }
+    deadline = time.monotonic() + budget_sec
+    delay = 0.5
+    opts = [("grpc.enable_http_proxy", 0)]
+    with grpc.insecure_channel(target, options=opts) as ch:
+        rpc = ch.unary_unary(_METHOD)
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return []
+            try:
+                raw = rpc(b"", timeout=min(rpc_timeout, max(0.2, rem)))
+                ids = _valid_chip_ids(_decode_chip_ids(raw))
+                if ids:
+                    return ids
+            except grpc.RpcError as e:
+                if e.code() not in retryable:
+                    return []
+            except (UnicodeDecodeError, ValueError):
+                pass
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return []
+            time.sleep(min(delay, rem))
+            delay = min(delay * 2.0, 2.0)
+
+def _main():
+    nodes_dir = sys.argv[1]
+    ids = _fetch_accelerator_ids()
+    if not ids:
+        return
+    node = os.environ.get("SLURMD_NODENAME") or socket.gethostname()
+    path = pathlib.Path(nodes_dir) / f"{node}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    data.setdefault("node", node)
+    data["accelerator_ids"] = ids
+    tmp = pathlib.Path(nodes_dir) / f".{node}.json.tmp"
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, path)
+
+if __name__ == "__main__":
+    _main()
+"""
+
+
 def render_slice_script(
     rows: list[tuple[str, str]],
     *,
     started_marker: str = "started",
     nodes_dir: str = "nodes",
+    container_image: str = "",
 ) -> str:
     """Renders the self-contained sbatch script for a TPU slice."""
     quoted_started = shlex.quote(started_marker)
@@ -894,21 +1021,49 @@ def render_slice_script(
         f"  python3 -c {shlex.quote(_NODE_METADATA_PYTHON)} "
         f"{quoted_nodes} || true",
         f"touch {quoted_started} || exit 1",
+    ]
+    if container_image:
+        quoted_image = shlex.quote(container_image)
+        quoted_mount = shlex.quote(f"{nodes_dir}:{nodes_dir}")
+        lines.extend(
+            [
+                f"if [[ -f {quoted_image} ]]; then",
+                '  timeout 60 srun --nodes="${SLURM_JOB_NUM_NODES:-1}" \\',
+                '    --ntasks="${SLURM_JOB_NUM_NODES:-1}" '
+                "--ntasks-per-node=1 \\",
+                "    --kill-on-bad-exit=0 --wait=10 \\",
+                f"    --container-image={quoted_image} \\",
+                f"    --container-mounts={quoted_mount} \\",
+                "    --container-workdir=/tmp \\",
+                "    env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "
+                "/opt/venv/bin/python3 -c "
+                f"{shlex.quote(_ACCELERATOR_IDS_PYTHON)} "
+                f"{quoted_nodes} || true",
+                "fi",
+            ]
+        )
+    lines += [
         "",
         "run_exp() {",
         "  local script=$1",
-        "  local dir child rc",
+        "  local dir child rc step_rc",
         '  dir=$(dirname "$script")',
-        '  rm -f "$dir/.chs_exit" || return 1',
-        '  (cd "$dir" && exec bash "$script" </dev/null '
+        '  rm -f "$dir"/.chs_{exit,step_exit,step_err} || return 1',
+        '  (cd "$dir" && exec setsid bash -c '
+        '\'trap "exit 143" TERM; source "$1"\' _ "$script" </dev/null '
         '>"$dir/slurm-$SLURM_JOB_ID.out" \\',
         '    2>"$dir/slurm-$SLURM_JOB_ID.err") &',
         "  child=$!",
-        '  trap \'kill -TERM "$child" 2>/dev/null || true; '
+        '  trap \'kill -TERM -- "-$child" 2>/dev/null || '
+        'kill -TERM "$child" 2>/dev/null || true; '
         'wait "$child" 2>/dev/null || true; exit 143\' TERM',
         '  wait "$child"',
         "  rc=$?",
         "  trap - TERM",
+        "  if [[ -s $dir/.chs_step_exit ]]; then",
+        '    step_rc=$(<"$dir/.chs_step_exit")',
+        "    [[ $step_rc =~ ^[0-9]+$ ]] && ((step_rc > rc)) && rc=$step_rc",
+        "  fi",
         '  echo "$rc" >"$dir/.chs_exit.tmp" &&',
         '    mv "$dir/.chs_exit.tmp" "$dir/.chs_exit"',
         "}",

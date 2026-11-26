@@ -1742,10 +1742,12 @@ def list_machine_types(ctx: click.Context, tpu: bool, gpu: bool) -> bool:
     metavar="NODE_LIST",
     help=(
         "Comma-separated list (or multiple flags) of individual nodes to run "
-        "the tests on (e.g., --nodes=node1,node2, -n node1 -n node2).\n\n"
-        f"{click.style('Note:', fg='yellow', bold=True)} For TPUs, individual "
-        "nodes are supported for single-host tests. Multi-host tests require "
-        "--nodepools."
+        "the tests on (e.g. --nodes=node1,node2).\n\n"
+        f"{click.style('Note:', fg='yellow', bold=True)} On Kubernetes, "
+        "individual TPU nodes are supported for single-host tests and "
+        "multi-host tests require --nodepools. On Slurm, use --nodes for "
+        "individual names or --nodelists for ranges. Both require complete "
+        "TPU slices."
         "\n\n "
     ),
     callback=validators.validate_non_empty_string,
@@ -1796,6 +1798,17 @@ def list_machine_types(ctx: click.Context, tpu: bool, gpu: bool) -> bool:
         "SuperPod into a single superslice for cross-cube testing."
         "\n\n "
     ),
+)
+@click.option(
+    "--layout",
+    metavar="LAYOUT",
+    help=(
+        "Slurm only. Required for dynamic TPU partitions and rejected on "
+        "static ones. Use <type>=<shape> (e.g. tpu7x=2x2x2 or v6e=2x4). "
+        "CHS fits complete slices within each targeted nodeset."
+        "\n\n "
+    ),
+    callback=validators.validate_non_empty_string,
 )
 @click.option(
     "--auto-approve",
@@ -1874,6 +1887,7 @@ def run(
     nodepools: str | None,
     partitions: str | None,
     superslice: bool = False,
+    layout: str | None = None,
     auto_approve: bool = False,
     run_id: str | None = None,
     storage_path: str | None = None,
@@ -1938,6 +1952,11 @@ def run(
         preflights.run_platform_preflights()
 
         scheduler = scheduler or detect_scheduler()
+        if layout and scheduler != "slurm":
+            raise ex.ChsValidationError(
+                "--layout is a Slurm option; it does not apply to the "
+                f"{scheduler} scheduler."
+            )
         scheduler_obj = get_scheduler(
             scheduler,
             nodes=nodes,
@@ -1945,6 +1964,7 @@ def run(
             nodepools=nodepools,
             partitions=partitions,
             superslice=superslice,
+            layout=layout,
         )
 
         resolved_raw_nodes = scheduler_obj.resolve_raw_nodes()
@@ -2005,6 +2025,11 @@ def run(
 
             suite_cfg = load_suite(suite)
             is_tiered = is_suite_tiered(suite_cfg)
+            if is_tiered and not scheduler_obj.supports_tiered_suites():
+                raise ex.ChsValidationError(
+                    f"Suite '{suite}' is tiered. This target requires a "
+                    "non-tiered suite or --tests."
+                )
 
             supported_tests = (
                 utils.tests.get_tests_by_machine_type_and_scheduler(
@@ -2094,7 +2119,11 @@ def run(
                 except ex.SuiteNotFoundException:
                     pass
 
-        if resources.is_tpu(machine_type) and scheduler_obj.nodes_arg:
+        if (
+            resources.is_tpu(machine_type)
+            and scheduler == "kubernetes"
+            and scheduler_obj.nodes_arg
+        ):
             skipped_tests = [
                 _get_test_name(t)
                 for t in parsed_tests or []
@@ -2313,6 +2342,8 @@ def run(
     else:
         scope = "all available nodes"
     console.print(f"  Nodes under test:  {scope}")
+    for line in scheduler_obj.run_preview_lines():
+        console.print(f"  {line}", markup=False, soft_wrap=True)
     console.print(
         f"  Tests Scheduled:   [{theme.CHS_HEADER_STYLE}]{test_names}"
         f"[/{theme.CHS_HEADER_STYLE}]"

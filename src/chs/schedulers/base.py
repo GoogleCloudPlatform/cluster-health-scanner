@@ -382,6 +382,14 @@ class BaseScheduler(abc.ABC):
         """
         return set()
 
+    def run_preview_lines(self) -> list[str]:
+        """Returns scheduler-specific lines for the run preview."""
+        return []
+
+    def supports_tiered_suites(self) -> bool:
+        """Returns whether the current run plan supports tiered suites."""
+        return True
+
     @abc.abstractmethod
     def write_ramble_config(
         self,

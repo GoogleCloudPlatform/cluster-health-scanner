@@ -562,21 +562,24 @@ class TestValidators(unittest.TestCase):
         )
         self.assertEqual(mixed_errors, [])
 
-    def test_tpu_topology_validator_leaves_slurm_to_platform_support(self):
-        """TPUs are not supported on Slurm; TestsValidator rejects them."""
+    def test_tpu_topology_validator_allows_slurm_nodes_and_nodelists(self):
         v = validators.topology.TpuTopologyValidator()
-        errors = v.validate(
-            {
-                "machine_type": "ct6e-standard-4t",
-                "scheduler": "slurm",
-                "scheduler_obj": mock.Mock(
-                    nodes_arg=None,
-                    nodelists_arg="node-[1-2]",
-                    partitions_arg=None,
-                ),
-            }
-        )
-        self.assertEqual(errors, [])
+        for kwargs in (
+            {"nodes_arg": None, "nodelists_arg": "node-[1-2]"},
+            {"nodes_arg": "node-1,node-2", "nodelists_arg": None},
+        ):
+            with self.subTest(kwargs=kwargs):
+                errors = v.validate(
+                    {
+                        "machine_type": "ct6e-standard-4t",
+                        "scheduler": "slurm",
+                        "scheduler_obj": mock.Mock(
+                            partitions_arg=None, **kwargs
+                        ),
+                        "tests": ["tpu-collectives"],
+                    }
+                )
+                self.assertEqual(errors, [])
 
     def test_conflict_validator_rejects_superslice_with_nodes(self):
         v = validators.ConflictValidator()

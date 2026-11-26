@@ -370,6 +370,7 @@ class TpuSlice:
     topology: str
     partition: str
     tpu_type: str
+    nodeset: str = ""
 
     @property
     def layout(self) -> str:

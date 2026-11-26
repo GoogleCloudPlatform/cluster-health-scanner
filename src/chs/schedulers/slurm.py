@@ -19,6 +19,7 @@ import concurrent.futures
 from contextlib import ExitStack
 import functools
 import importlib.resources as pkg_resources
+import itertools
 import json
 import logging
 import math
@@ -26,6 +27,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 from typing import Any
 
 import click
@@ -33,7 +35,7 @@ import google.auth
 import yaml
 
 from chs import exceptions as ex
-from chs import resources, tpu_runtime_versions
+from chs import image, resources, tpu_runtime_versions
 from chs.constants import (
     SLURM_CMD_TIMEOUT_SEC,
     SLURM_EMPTY_VALUES,
@@ -72,15 +74,21 @@ def _parse_slurm_config(output: str) -> dict[str, str]:
     return config
 
 
-def _read_exit_code(exp_dir: str) -> int | None:
-    """Returns the integer exit code in .chs_exit, or None if missing."""
+def _read_exp_markers(exp_dir: str) -> tuple[int | None, str]:
+    """Returns (exit_code, step_err) recorded for a slice experiment."""
     if not exp_dir:
-        return None
+        return None, ""
     try:
-        raw = Path(exp_dir, ".chs_exit").read_text().strip()
+        raw_exit = Path(exp_dir, ".chs_exit").read_text().strip()
     except OSError:
-        return None
-    return int(raw) if raw.isdigit() else None
+        return None, ""
+    if not raw_exit.isdigit():
+        return None, ""
+    try:
+        step_err = Path(exp_dir, ".chs_step_err").read_text().strip()
+    except OSError:
+        step_err = ""
+    return int(raw_exit), step_err
 
 
 def _sbatch_nodes(script: str) -> list[str]:
@@ -93,6 +101,23 @@ def _sbatch_nodes(script: str) -> list[str]:
     return [n for n in match.group(1).split(",") if n] if match else []
 
 
+def _script_container_image(script: str) -> str:
+    """Returns the expanded `--container-image` path from a script, or ''."""
+    for candidate in (
+        Path(script),
+        Path(script).with_name("execute_experiment"),
+    ):
+        try:
+            content = candidate.read_text()
+        except OSError:
+            continue
+        match = re.search(r"--container-image[= ](\S+)", content)
+        path = match.group(1).strip("'\"") if match else ""
+        if path and "{" not in path:
+            return path
+    return ""
+
+
 def boolean_representer(dumper, data):
     return dumper.represent_scalar("tag:yaml.org,2002:bool", str(data))
 
@@ -100,6 +125,18 @@ def boolean_representer(dumper, data):
 yaml.Dumper.add_representer(bool, boolean_representer)
 
 logger = logging.getLogger(__name__)
+
+
+def _chs_container_variables(chs_image: str) -> dict[str, str]:
+    """Returns the variables that run TPU tests in the CHS image via pyxis.
+
+    enroot names a registry image `docker://<registry>#<path>:<tag>`.
+    """
+    registry, _, path = chs_image.partition("/")
+    return {
+        "chs_container_uri": f"docker://{registry}#{path}",
+        "chs_container_name": path.rsplit("/", 1)[-1],
+    }
 
 
 class SlurmScheduler(BaseScheduler):
@@ -119,7 +156,7 @@ class SlurmScheduler(BaseScheduler):
         base = os.getenv(
             "ENROOT_BASE", os.path.join(os.path.expanduser("~"), ".enroot")
         )
-        return {
+        paths = {
             "ENROOT_RUNTIME_PATH": os.getenv(
                 "ENROOT_RUNTIME_PATH", os.path.join(base, "run")
             ),
@@ -130,6 +167,12 @@ class SlurmScheduler(BaseScheduler):
                 "ENROOT_CONFIG_CREDENTIALS", os.path.join(base, ".credentials")
             ),
         }
+        if self._runs_tpu:
+            temp = os.getenv("ENROOT_TEMP_PATH") or os.path.join(
+                tempfile.gettempdir(), str(os.getuid()), "tmp"
+            )
+            paths["ENROOT_TEMP_PATH"] = os.path.abspath(temp)
+        return paths
 
     def __init__(
         self,
@@ -162,6 +205,7 @@ class SlurmScheduler(BaseScheduler):
         self._resolved_raw_nodes: list[str] | None = None
         self._slurm_config: dict[str, str] | None = None
         self._tpu_inventory: slurm_tpu.TpuSliceInventory | None = None
+        self._runs_tpu = False
         self._dynamic_partitions: dict[str, slurm_dynamic.DynamicPartition] = {}
         self._dynamic_plan: list[slurm_tpu.TpuSlice] = []
         self.suite_deadline: int | None = None
@@ -171,6 +215,8 @@ class SlurmScheduler(BaseScheduler):
         self._workspace_path: str = ""
         self._run_id: str = ""
         self._lost_jobs: dict[str, ReasonCode] = {}
+        self._refreshed_dirs: set[str] = set()
+        self.node_to_accelerator_ids: dict[str, list[str]] = {}
 
     def bind_run_context(
         self, app_data: Any, workspace_name: str, workspace_path: str
@@ -190,7 +236,11 @@ class SlurmScheduler(BaseScheduler):
             return
         if app_data and workspace_name:
             run_data = app_data.get_run(workspace_name) or {}
-            for attr in ("node_to_instance_id", "node_to_physical_host"):
+            for attr in (
+                "node_to_instance_id",
+                "node_to_physical_host",
+                "node_to_accelerator_ids",
+            ):
                 for node, value in (run_data.get(attr) or {}).items():
                     getattr(self, attr).setdefault(node, value)
         self._ingest_slice_node_metadata()
@@ -201,8 +251,6 @@ class SlurmScheduler(BaseScheduler):
     def manages_startup_timeout(self, job_id: str) -> bool:
         """Returns whether poll_jobs enforces startup timeout for job_id."""
         return ":" in job_id
-
-    _boots_dynamic_slices = False
 
     @property
     def name(self) -> str:
@@ -425,30 +473,23 @@ class SlurmScheduler(BaseScheduler):
         try:
             slurm_cfg = self._read_slurm_config()
             slurm_tpu.check_tpu_support(slurm_cfg)
-            if self._boots_dynamic_slices:
-                plan = slurm_dynamic.plan_dynamic_slices(
-                    nodes,
-                    raw_nodes,
-                    requested=requested,
-                    named_flag=named_flag,
-                    layout=self.layout_arg,
-                    read_partitions=read_partitions,
-                    slurm_config=slurm_cfg,
-                    find_targeted_nodes=self._find_targeted_nodes,
-                )
-                if plan is not None:
-                    self._dynamic_partitions = plan.partitions
-                    self._dynamic_plan = plan.slices
-                    self._tpu_inventory = plan.inventory
-                    self._record_skips(plan.skip_reasons)
-                    return plan.selected_nodes
+            plan = slurm_dynamic.plan_dynamic_slices(
+                nodes,
+                raw_nodes,
+                requested=requested,
+                named_flag=named_flag,
+                layout=self.layout_arg,
+                read_partitions=read_partitions,
+                slurm_config=slurm_cfg,
+                find_targeted_nodes=self._find_targeted_nodes,
+            )
+            if plan is not None:
+                self._dynamic_partitions = plan.partitions
+                self._dynamic_plan = plan.slices
+                self._tpu_inventory = plan.inventory
+                self._record_skips(plan.skip_reasons)
+                return plan.selected_nodes
             if self.layout_arg:
-                if not self._boots_dynamic_slices and any(
-                    nodes[n].is_dynamic_tpu for n in tpu_nodes
-                ):
-                    raise ex.ChsValidationError(
-                        "Dynamic TPU slices are not enabled yet."
-                    )
                 raise ex.ChsValidationError(
                     "--layout is only supported for dynamic TPU partitions; "
                     "static TPU slice shapes are fixed."
@@ -487,6 +528,37 @@ class SlurmScheduler(BaseScheduler):
         """Returns the slice job time limit in minutes."""
         deadline = self.suite_deadline or resources.DEFAULT_DEADLINE
         return math.ceil((deadline * 1.1 + _SETUP_ALLOWANCE_SEC) / 60)
+
+    def run_preview_lines(self) -> list[str]:
+        """Describes the dynamic slices the run will boot."""
+        lines: list[str] = []
+        for name, planned in itertools.groupby(
+            self._dynamic_plan, key=lambda s: s.partition
+        ):
+            partition = self._dynamic_partitions[name]
+            groups = collections.Counter(
+                (s.nodeset, s.layout, len(s.nodes)) for s in planned
+            )
+            slices = "; ".join(
+                f"{count} x {layout} ({vms} VM{'s' if vms > 1 else ''}) on "
+                f"nodeset {nodeset}"
+                for (nodeset, layout, vms), count in groups.items()
+            )
+            lines.append(
+                f"Boots on {name}: {slices}; up to "
+                f"{math.ceil(partition.boot_budget / 60)} min"
+            )
+            lines.append(
+                f"Partition {name}: {len(partition.usable)} of "
+                f"{partition.total_nodes} dynamic TPU slots idle"
+            )
+        return lines
+
+    def supports_tiered_suites(self) -> bool:
+        """Dynamic TPU slices disable tiered suites to avoid rebooting VMs
+        between tiers.
+        """
+        return not self._dynamic_plan
 
     def detect_nodes_hardware(self, nodes: list[str]) -> list[str]:
         """Detects machine types; dynamic slices resolve type from GRES."""
@@ -571,6 +643,14 @@ class SlurmScheduler(BaseScheduler):
             topologies=dict(sorted(topologies.items())),
             nodepool_count=None,
         )
+
+    def get_accelerator_ids(self, nodes: list[str]) -> dict[str, list[str]]:
+        """Returns TPU accelerator IDs pushed by booted slice nodes."""
+        return {
+            node: list(ids)
+            for node in nodes
+            if (ids := self.node_to_accelerator_ids.get(node))
+        }
 
     def get_run_metadata(
         self, nodes: list[str], machine_type: str
@@ -839,7 +919,7 @@ class SlurmScheduler(BaseScheduler):
             return {}
 
     def _ensure_enroot_directories(self) -> None:
-        """Ensures that Enroot runtime and cache directories exist."""
+        """Creates the Enroot directories, except the credentials file."""
         for k, d in self._enroot_paths.items():
             if k != "ENROOT_CONFIG_CREDENTIALS" and not os.path.exists(d):
                 try:
@@ -864,6 +944,7 @@ class SlurmScheduler(BaseScheduler):
         images_dir: str | None = None,
         experimental: bool = False,
     ) -> None:
+        self._runs_tpu = is_tpu(machine_type)
         self._ensure_enroot_directories()
         nodes = self.get_nodes_under_test()
         logger.debug("Configuring workspace with slurm_template.yaml")
@@ -875,7 +956,7 @@ class SlurmScheduler(BaseScheduler):
                 config = yaml.safe_load(f)
 
         tcp_interfaces_str = ""
-        if not is_tpu(machine_type):
+        if not self._runs_tpu:
             tcp_interfaces = self._discover_network_interfaces()
             if not tcp_interfaces:
                 raise ex.NetworkDiscoveryException(
@@ -904,6 +985,8 @@ class SlurmScheduler(BaseScheduler):
         variables["allow_interdomain_pairs"] = self.allow_interdomain_pairs(
             machine_type
         )
+        if self._runs_tpu:
+            variables.update(_chs_container_variables(image.get_image()))
 
         logger.debug("Configuration: %r", config)
 
@@ -1047,12 +1130,22 @@ class SlurmScheduler(BaseScheduler):
             max_budget = max(max_budget, spec.boot_budget)
             Path(started_path).unlink(missing_ok=True)
             for _, exp_dir in by_slice[slice_name]:
-                Path(exp_dir, ".chs_exit").unlink(missing_ok=True)
+                for marker in (".chs_exit", ".chs_step_err", ".chs_step_exit"):
+                    Path(exp_dir, marker).unlink(missing_ok=True)
+            container_image = next(
+                (
+                    img
+                    for _, s in slice_rows
+                    if (img := _script_container_image(s))
+                ),
+                "",
+            )
             Path(slice_script).write_text(
                 slurm_dynamic.render_slice_script(
                     slice_rows,
                     started_marker=started_path,
                     nodes_dir=nodes_dir,
+                    container_image=container_image,
                 )
             )
             os.chmod(slice_script, 0o755)
@@ -1131,7 +1224,7 @@ class SlurmScheduler(BaseScheduler):
             len(submitted),
             f" on {partitions}" if partitions else "",
             format_names(submitted, MAX_NAMES_SHOWN),
-            max_budget // 60,
+            math.ceil(max_budget / 60),
         )
         return job_to_dir
 
@@ -1201,6 +1294,7 @@ class SlurmScheduler(BaseScheduler):
 
         new_ids: dict[str, str] = {}
         new_hosts: dict[str, str] = {}
+        new_acc: dict[str, list[str]] = {}
         new_topo: list[tuple[str, str, str]] = []
         for entry in entries:
             if entry.startswith(".") or not entry.endswith(".json"):
@@ -1235,11 +1329,22 @@ class SlurmScheduler(BaseScheduler):
                     )
             if physical_host:
                 new_hosts[node] = physical_host
+            raw_acc = payload.get("accelerator_ids")
+            if isinstance(raw_acc, list):
+                acc = sorted(
+                    {
+                        x.strip()
+                        for x in raw_acc
+                        if isinstance(x, str) and x.strip()
+                    }
+                )
+                if acc:
+                    new_acc[node] = acc
 
-        if new_ids or new_hosts:
+        if new_ids or new_hosts or new_acc:
             if self._app_data and self._workspace_name:
                 run_data = self._app_data.get_run(self._workspace_name) or {}
-                merged = {
+                merged: dict[str, Any] = {
                     "node_to_instance_id": {
                         **(run_data.get("node_to_instance_id") or {}),
                         **new_ids,
@@ -1249,6 +1354,14 @@ class SlurmScheduler(BaseScheduler):
                         **new_hosts,
                     },
                 }
+                if new_acc:
+                    merged["node_to_accelerator_ids"] = {
+                        **(run_data.get("node_to_accelerator_ids") or {}),
+                        **new_acc,
+                    }
+                    self.node_to_accelerator_ids.update(
+                        merged["node_to_accelerator_ids"]
+                    )
                 self.node_to_instance_id.update(merged["node_to_instance_id"])
                 self.node_to_physical_host.update(
                     merged["node_to_physical_host"]
@@ -1257,6 +1370,7 @@ class SlurmScheduler(BaseScheduler):
             else:
                 self.node_to_instance_id.update(new_ids)
                 self.node_to_physical_host.update(new_hosts)
+                self.node_to_accelerator_ids.update(new_acc)
 
         if new_topo:
             topology = load_topology(self._workspace_path)
@@ -1444,7 +1558,6 @@ class SlurmScheduler(BaseScheduler):
             else []
         )
         requeued_set = set(requeued)
-        refreshed_dirs: set[str] = set()
         lost: dict[tuple[str, str], list[str]] = {}
         for job_id in post_boot_ids:
             holder, _, exp_key = job_id.partition(":")
@@ -1455,32 +1568,48 @@ class SlurmScheduler(BaseScheduler):
                 if self._workspace_path
                 else ""
             )
-            exit_code = _read_exit_code(exp_dir)
-            if (
-                exp_dir
-                and ended
-                and exit_code is None
-                and exp_dir not in refreshed_dirs
-            ):
+            exit_code, step_err = _read_exp_markers(exp_dir)
+            need_refresh = bool(exp_dir) and (
+                (ended and exit_code is None)
+                or (exit_code is not None and exit_code != 0 and not step_err)
+            )
+            if need_refresh and exp_dir not in self._refreshed_dirs:
                 slurm_dynamic.refresh_nfs_dir(exp_dir)
-                refreshed_dirs.add(exp_dir)
-                exit_code = _read_exit_code(exp_dir)
+                self._refreshed_dirs.add(exp_dir)
+                exit_code, step_err = _read_exp_markers(exp_dir)
+            node_fail = step_err == "node_fail"
             sig_codes = (130, 137, 143) if ended else (130, 143)
-            if exit_code is not None and (
-                exit_code not in sig_codes
-                or status == JobStatus.COMPLETED.value
+            if step_err == "timeout" and exit_code:
+                statuses[job_id] = JobStatus.TIMEOUT.value
+            elif (
+                exit_code is not None
+                and not node_fail
+                and (
+                    exit_code == 0
+                    or (not step_err and exit_code not in sig_codes)
+                    or status == JobStatus.COMPLETED.value
+                )
             ):
                 statuses[job_id] = JobStatus.COMPLETED.value
-            elif not ended or status in (
-                JobStatus.CANCELLED.value,
-                JobStatus.TIMEOUT.value,
-                JobStatus.DEADLINE.value,
+            elif not ended or (
+                not node_fail
+                and status
+                in (
+                    JobStatus.CANCELLED.value,
+                    JobStatus.TIMEOUT.value,
+                    JobStatus.DEADLINE.value,
+                )
             ):
                 statuses[job_id] = status
             else:
                 statuses[job_id] = JobStatus.DEADLINE.value
                 self._lost_jobs[job_id] = ReasonCode.SLICE_LOST
-                lost.setdefault((holder, state), []).append(exp_key)
+                lost_state = (
+                    "NODE_FAIL"
+                    if node_fail and status == JobStatus.COMPLETED.value
+                    else state
+                )
+                lost.setdefault((holder, lost_state), []).append(exp_key)
 
         if requeued:
             self._cancel_slice_jobs(requeued, "requeued TPU slice jobs")

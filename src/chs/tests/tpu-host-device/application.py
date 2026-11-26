@@ -73,8 +73,8 @@ class TpuHostDevice(ExecutableApplication):
         template=[
             "printf '%b' '{benchmarks_yaml_escaped}' | tee {config_file}",
             "printf '%b' '{benchmarks_yaml_d2h_escaped}' | tee {config_file_d2h}",
-            'set -o pipefail; {driver_escape_overrides} {tpu_run_wrapper} env PYTHONUNBUFFERED=1 tpums benchmark run-config {config_file} 2>&1 | sed "s/^/HOST $\\{MY_NODE_NAME:-$(hostname)\\}: /"',
-            'set -o pipefail; {driver_escape_overrides} {tpu_run_wrapper} env PYTHONUNBUFFERED=1 tpums benchmark run-config {config_file_d2h} 2>&1 | sed "s/^/HOST $\\{MY_NODE_NAME:-$(hostname)\\}: /"',
+            """{driver_escape_overrides} {tpu_run_wrapper} bash -c 'set -o pipefail; env PYTHONUNBUFFERED=1 tpums benchmark run-config {config_file} 2>&1 | sed "s/^/HOST $\\{MY_NODE_NAME:-$(hostname)\\}: /"'""",
+            """{driver_escape_overrides} {tpu_run_wrapper} bash -c 'set -o pipefail; env PYTHONUNBUFFERED=1 tpums benchmark run-config {config_file_d2h} 2>&1 | sed "s/^/HOST $\\{MY_NODE_NAME:-$(hostname)\\}: /"'""",
         ],
         use_mpi=False,
     )

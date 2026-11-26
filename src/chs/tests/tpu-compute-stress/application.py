@@ -40,12 +40,17 @@ class TpuComputeStress(ExecutableApplication):
         default="7",
         description="Highest libtpu DVFS P-state the chip supports",
     )
+    variable(
+        "tpu_run_wrapper",
+        default="",
+        description="Wrapper command for running TPU benchmarks (e.g. srun on Slurm)",
+    )
 
     executable(
         "execute",
         template=[
-            f"echo '{_B64_SCRIPT}' | base64 -d > tpu_compute_stress.py",
-            'LIBTPU_INIT_ARGS="$\\{LIBTPU_INIT_ARGS:-\\} --xla_tpu_dvfs_p_state={max_p_state}" CHS_EXPERIMENTAL={chs_experimental} $\\{CHS_PYTHON:-python3\\} tpu_compute_stress.py',
+            f"sh -c \"echo '{_B64_SCRIPT}' | base64 -d > tpu_compute_stress.py\"",
+            'LIBTPU_INIT_ARGS="$\\{LIBTPU_INIT_ARGS:-\\} --xla_tpu_dvfs_p_state={max_p_state}" CHS_EXPERIMENTAL={chs_experimental} {tpu_run_wrapper} $\\{CHS_PYTHON:-python3\\} tpu_compute_stress.py',
         ],
         use_mpi=False,
     )

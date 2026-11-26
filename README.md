@@ -9,7 +9,7 @@ Cluster Health Scanner (CHS) is an end-to-end diagnostic tool for evaluating the
 - **Unified:** One tool, one set of commands, and one report format for TPUs and GPUs, including day-zero support for next-generation architectures.
 - **Multiple environments:** Native support for Kubernetes, Slurm, and standalone TPU and GPU VMs. CHS automatically detects the scheduler and accelerator (machine type), so you don't need to specify them.
 - **Scalable validation:** Scales seamlessly from isolating single-host faults to validating multi-node topologies and the networking between them.
-- **Slicing support:** Full orchestration support for both dynamic and static TPU slice topologies on Kubernetes.
+- **Slicing support:** CHS tests static and dynamic TPU slices on Kubernetes and Slurm.
 - **Safe by default:** Preflight checks validate the targets, and CHS tests only idle nodes, so running workloads aren't disrupted.
 - **Clear verdicts:** CHS compares each metric with a precalibrated baseline for the accelerator and reports a clear health status for every test result instead of raw logs.
 - **Extensible:** Plug-in architecture that lets users [add their own tests](docs/test-development.md).
@@ -29,7 +29,8 @@ Sample interactive health report (`bill_of_health.html`):
 ### Limitations
 
 - Multiple TPU slices can be tested in parallel in a single run, with a **max** topology per slice of `4x4x4` on TPU7x (or larger via `--superslice` across dynamic `4x4x4` cube pools in the same SuperPod) and `16x16` on TPU v6e.
-- **Cross-slice testing** is not supported; each TPU slice is tested independently.
+- On **Slurm**, CHS tests each TPU slice independently. Cross-slice tests are not supported.
+- [Dynamic TPU partitions on Slurm](#dynamic-tpu-nodesets) require an explicit target and `--layout`. A plain `chs run` never boots dynamic TPU VMs.
 
 ## Installation
 
@@ -108,8 +109,36 @@ Where you run CHS depends on the environment that you're testing:
   machine us-docker.pkg.dev login oauth2accesstoken password $(gcloud auth application-default print-access-token)
   EOF
   ```
+  For TPUs, see [TPU on Slurm](#tpu-on-slurm).
 - **Standalone (TPU VM):** Run CHS **directly on the TPU VM**, which must expose TPU devices under `/dev/vfio`. Run as `root` or raise the **memlock limit** (`ulimit -l unlimited`) before running native TPU tests.
 - **Standalone (GPU VM):** Run CHS **directly on the GPU VM**, which needs the **NVIDIA driver** loaded (GPU devices under `/dev/nvidia<n>`) and **Docker**. Each test runs in a container on the VM's Docker daemon, which CHS reaches as `docker` or `sudo -n docker` (from the CHS container, with the VM's own `docker` CLI). Containers get the GPUs through the NVIDIA container runtime if Docker has it, otherwise through the VM's driver. CHS pulls the test images (from Docker Hub and `nvcr.io`) before the first test starts. On a single GPU VM, CHS runs `nvidia-smi`, `dcgm`, `gemm` and `stream`; the `nccl-*` tests need Kubernetes or Slurm.
+
+### TPU on Slurm
+
+For TPU v6e and TPU7x, use Google's TPU Slurm images (Slurm 26.05) or Slurm 26.11 or later. Check that:
+
+- `JobSubmitPlugins` and `GresTypes` both include `tpu` in `scontrol show config`.
+- Enroot and Pyxis can run the CHS image on the TPU nodes using the credentials above.
+- TPU jobs have unlimited memlock (`ulimit -l`). CHS warns if the limit is lower. Before each test, each host must be able to open its VFIO devices (4 on v6e, 8 on TPU7x). See [troubleshooting](docs/troubleshooting.md#chs-preflight-failed-in-the-log-of-a-tpu-test-on-slurm).
+
+CHS submits one Slurm job per complete slice. Per-host and multi-host [TPU tests](src/chs/tests/README.md#tpu-tests) run as `srun` steps as soon as that slice starts, without waiting for other slices. Static partitions also support tiered suites, with a separate job per participating slice in each tier.
+
+**Static slices** use existing VMs. Run `chs run --partitions tpu-static` without `--layout`: Slurm's block topology fixes the shape. CHS skips the entire slice if it can't verify the block or if any node is busy, unavailable or not targeted. This applies even to single-host tests.
+
+For both static and dynamic slices, if only some submitted jobs start, CHS continues with those slices. The report marks tests on slices that failed to start as `DEADLINE` with reason `NOT_SCHEDULED`. If no slice starts, CHS exits with an error and no report.
+
+#### Dynamic TPU nodesets
+
+Target dynamic nodes (`tpu_dynamic`) with one of `--partitions`, `--nodes` (individual names) or `--nodelists` (Slurm ranges). Pass `--layout=<type>=<shape>` matching the nodes' TPU type, for example `tpu7x=2x2x2` or `v6e=2x4`. Run static and dynamic nodes separately. Dynamic partitions support `lite`, `standard` and `--tests`, but not tiered suites.
+
+To fill a partition with two-VM slices, or boot just one on two named slots:
+
+```bash
+chs run --partitions tpu-dyn --layout tpu7x=2x2x2
+chs run --nodelists 'mycluster-tpudyn-[0-1]' --layout tpu7x=2x2x2
+```
+
+CHS fits as many complete slices as possible within each targeted nodeset and skips leftover slots. You can target multiple partitions of the same machine type, for example `--partitions p1,p2`. Review the planned boots and idle slots per partition before confirming. Slurm boots the VMs for each job and handles power-down when it ends.
 
 ### Required IAM roles (Google Cloud)
 

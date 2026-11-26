@@ -43,15 +43,18 @@ Run tests or a suite on your cluster, TPU VM, or GPU VM. All nodes targeted in a
 | `-t`, `--tests TEST_LIST` | Comma-separated list (or multiple flags) of individual tests to run instead of a full suite. |
 | `--nodepools NODEPOOL_LIST` | Comma-separated list (or multiple flags) of Kubernetes node pools to target. Required when targeting multi-host TPU tests on Kubernetes. |
 | `--superslice` | Combine multiple dynamic TPU7x `4x4x4` node pools in the same SuperPod into a single superslice for cross-cube testing (Kubernetes only). |
-| `--nodes NODE_LIST` | Comma-separated list (or multiple flags) of individual nodes to run the tests on. For TPUs, individual nodes are supported for single-host tests; multi-host tests require `--nodepools`. |
-| `--partitions PARTITION_LIST` | Comma-separated list (or multiple flags) of Slurm partitions to run the tests on. |
-| `--nodelists NODE_PATTERN_LIST` | Slurm nodelist pattern representing the nodes to target (for example `node-[1-3],node-[4-5]`). |
+| `--nodes NODE_LIST` | Individual node names, comma-separated or repeated. For Kubernetes TPUs, runs single-host tests only. For Slurm ranges, use `--nodelists`. |
+| `--partitions PARTITION_LIST` | Slurm partitions, comma-separated or repeated. TPU jobs run only in the specified partitions. |
+| `--nodelists NODE_PATTERN_LIST` | Slurm node names or bracket ranges, for example `--nodelists 'node-[1-3],node-[4-5]'`. |
+| `--layout LAYOUT` | Required for [dynamic Slurm TPU partitions](../README.md#dynamic-tpu-nodesets) and rejected on static partitions. Use `<type>=<shape>` matching the TPU type, for example `tpu7x=2x2x2` or `v6e=2x4`. |
 | `-y`, `--auto-approve` | Automatically confirm the execution preview without prompting. Useful for automated scripts and CI environments. |
 | `--run-id TEXT` | Custom run ID for this CHS execution. If omitted, a unique identifier based on the cluster name and suite (for example `cluster-name-lite-hash`) is automatically generated. |
 | `--scheduler [kubernetes\|slurm\|standalone]` | Scheduler to use, overriding automatic scheduler detection. |
 | `--storage-path DESTINATION` | Where to save this run's results. A `gs://bucket[/prefix]` URI uploads them to GCS instead of the configured storage. Any other value is a local directory: results go to `<DESTINATION>/<workspace_name>/` instead of `./chs-output/`. With Docker, use a path under `/workspace/chs-output` or a bind-mounted directory. |
 | `--only-infra-id` | Only include CHS Infrastructure IDs (`CHS Host ID`, `CHS Subblock ID`, `CHS Block ID`) instead of orchestrator or VM IDs in TPU Bill of Health outputs (`bill_of_health.json` and `bill_of_health.pdf`). Applies to TPU runs only; workspace archives and exported logs still keep raw node names. |
 | `--experimental` | Enable features that are in alpha or beta. They may change or be removed without notice. |
+
+On Slurm, choose at most one of `--partitions`, `--nodes` and `--nodelists`. [TPU tests on Slurm](../README.md#tpu-on-slurm) require complete slices, even for single-host tests. For dynamic TPUs, specify a target and `--layout`. CHS skips leftover nodes within each nodeset.
 
 **Examples:**
 
@@ -71,6 +74,9 @@ chs run --superslice --nodepools np-a,np-b
 
 # Run the default 'lite' suite on a Slurm partition
 chs run --partitions gpu-partition
+chs run --partitions tpu-static
+chs run --partitions tpu-dyn --layout tpu7x=2x2x2
+chs run --nodelists 'mycluster-tpudyn-[0-1]' --layout tpu7x=2x2x2
 
 # Run the default 'lite' suite on a standalone TPU or GPU VM
 chs run

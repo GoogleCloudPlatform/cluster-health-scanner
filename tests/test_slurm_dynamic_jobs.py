@@ -22,15 +22,17 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest.mock import Mock, patch
 
 from chs import exceptions as ex
 from chs.schedulers import slurm_dynamic as dyn
-from chs.schedulers.slurm import SlurmScheduler
+from chs.schedulers.slurm import SlurmScheduler, _script_container_image
 from chs.testkit import context as testkit_context
 from chs.utils.app_data import ChsAppData
 from chs.utils.lifecycle import ReasonCode
@@ -223,9 +225,6 @@ class SliceSubmissionAndLifecycleTest(unittest.TestCase):
     def setUp(self):
         self.addCleanup(logging.disable, logging.root.manager.disable)
         logging.disable(logging.CRITICAL)
-        self.enterContext(
-            patch.object(SlurmScheduler, "_boots_dynamic_slices", True)
-        )
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.ws = self.tmp / "ws1"
@@ -290,10 +289,12 @@ class SliceSubmissionAndLifecycleTest(unittest.TestCase):
         }
         testkit_context.write_inventory(str(self.cfg), inv)
 
-    def mark(self, key, code):
+    def mark(self, key, code, err=None):
         d = self.ws / "experiments" / key
         d.mkdir(parents=True, exist_ok=True)
         (d / ".chs_exit").write_text(f"{code}\n")
+        if err:
+            (d / ".chs_step_err").write_text(f"{err}\n")
 
     def poll_holder(self, sacct_st, scontrol="", ids=(), sched=None):
         calls = []
@@ -384,7 +385,10 @@ class SliceSubmissionAndLifecycleTest(unittest.TestCase):
         exp0 = j2d["301:info/w/i0"]
         markers = [
             self.slices_dir / "tpu-dyn-0.started",
-            Path(exp0, ".chs_exit"),
+            *(
+                Path(exp0, f)
+                for f in (".chs_exit", ".chs_step_exit", ".chs_step_err")
+            ),
         ]
         for m in markers:
             m.write_text("1")
@@ -521,6 +525,13 @@ class SliceSubmissionAndLifecycleTest(unittest.TestCase):
 
         write_node(_D0, "id-0", "/b/s1/h0", block="b", subblock="s1", host="h0")
         write_node(_D1, "id-1", "", block="b", subBlock="s2", host="h1")
+        d0_path = self.nodes_dir / f"{_D0}.json"
+        d0_data = json.loads(d0_path.read_text())
+        d0_data["accelerator_ids"] = [
+            "chip_b_" + "x" * 24,
+            "chip_a_" + "x" * 24,
+        ]
+        d0_path.write_text(json.dumps(d0_data))
         (self.slices_dir / "tpu-dyn-0.started").write_text("")
         self.mark("info/w/i0", 0)
         got = _pairs(sched.poll_jobs(list(jobs)))
@@ -543,10 +554,15 @@ class SliceSubmissionAndLifecycleTest(unittest.TestCase):
             "instance_id": "id-0",
         }
         self.assertEqual(_load(self.ws, "host_metadata.json")[_D0], hm0)
+        want_hw = {_D0: ["chip_a_" + "x" * 24, "chip_b_" + "x" * 24]}
+        self.assertEqual(_load(self.ws, "hardware_ids.json"), want_hw)
         shutil.rmtree(self.nodes_dir)
+        (self.ws / "hardware_ids.json").unlink()
         static_fresh = SlurmScheduler()
         static_fresh.sync_run_metadata(self.app_data, "ws1", str(self.ws))
         self.assertEqual(_load(self.ws, "host_metadata.json")[_D0], hm0)
+        self.assertEqual(static_fresh.get_accelerator_ids(_DPAIR), want_hw)
+        self.assertEqual(_load(self.ws, "hardware_ids.json"), want_hw)
         dyn.refresh_nfs_dir(wd)
         self.assertFalse(list(self.slices_dir.glob(".chs_nfs_sync.*")))
         dyn.refresh_nfs_dir(str(self.ws / "missing"))
@@ -607,6 +623,34 @@ class SliceSubmissionAndLifecycleTest(unittest.TestCase):
             ("COMPLETED", _OK),
         ):
             self.assertEqual(one(s, "301:a/w/sig"), exp, s)
+
+        self.mark("a/w/dead", 1, "node_fail")
+        self.mark("a/w/hung", 143, "timeout")
+        self.mark("a/w/abrt", 143, "aborted")
+        flushing = self.ws / "experiments" / "a/w/flushing"
+        flushing.mkdir(parents=True)
+        (flushing / ".chs_step_err").write_text("timeout\n")
+        self.assertEqual(one("RUNNING", "301:a/w/dead"), _RUN)
+        self.assertEqual(one("TIMEOUT", "301:a/w/dead"), _LOST)
+        self.assertEqual(one("RUNNING", "301:a/w/flushing"), _RUN)
+        ids = ["301:a/w/done", "301:a/w/dead", "301:a/w/hung", "301:a/w/abrt"]
+        logging.disable(logging.NOTSET)
+        with self.assertLogs("chs.schedulers.slurm", "WARNING") as logs:
+            ended, _ = self.poll_holder("COMPLETED", ids=ids)
+        want = {
+            "301:a/w/done": _OK,
+            "301:a/w/dead": _LOST,
+            "301:a/w/hung": _TO,
+            "301:a/w/abrt": _OK,
+        }
+        self.assertEqual(_pairs(ended), want)
+        self.assertIn("TPU slice job 301 ended (NODE_FAIL)", logs.output[0])
+        nf_ids = ["301:a/w/done", "301:a/w/abrt", "301:a/w/none"]
+        nf, _ = self.poll_holder("NODE_FAIL", ids=nf_ids)
+        self.assertEqual(
+            _pairs(nf),
+            {"301:a/w/done": _OK, "301:a/w/abrt": _LOST, "301:a/w/none": _LOST},
+        )
 
     def test_sticky_lost_late_nfs_and_errors(self):
         self.write_inv(job_id="301")
@@ -741,14 +785,15 @@ class SliceScriptTest(unittest.TestCase):
             timeout=60,
         )
 
-    def test_runs_groups(self):
+    def test_runs_groups_and_propagates_step_exit(self):
         sib = self.nodes_dir / "other-slice.json"
         sib.parent.mkdir(parents=True)
         sib.write_text('{"instance_id": "keep"}\n')
+        tail = "date +%s > .slurm_script_end_time\n"
         rows = [
             ("g1", self.exp("a", sleep=0.1)),
             ("g1", self.exp("b", code=3)),
-            ("g2", self.exp("c", code=2)),
+            ("g2", self.exp("c", extra=f"echo 2 > .chs_step_exit\n{tail}")),
         ]
         res = self.run_slice(rows)
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -880,6 +925,270 @@ class SliceScriptTest(unittest.TestCase):
                         sorted(caught.read_text().splitlines()),
                         [str(i) for i in range(count)],
                     )
+
+    def test_waits_for_nested_wrapper_cleanup_and_skips_next_step(self):
+        ready = self.dir / "nested-ready"
+        flushed = self.dir / "nested-flushed"
+        step2 = self.dir / "nested-step2"
+        inner = self.dir / "inner.sh"
+        inner.write_text(
+            f"#!/bin/bash\n"
+            f"trap 'sleep 0.2; echo ok > {flushed}; exit 143' TERM\n"
+            f"echo ok > {ready}\n"
+            f"sleep 10 & wait\n"
+        )
+        exp = self.dir / "nested-exp.sh"
+        exp.write_text(f"#!/bin/bash\nbash {inner}\necho bad > {step2}\n")
+        self.script.write_text(
+            dyn.render_slice_script(
+                [("g", str(exp))],
+                started_marker=str(self.started),
+                nodes_dir=str(self.nodes_dir),
+            )
+        )
+        self.started.unlink(missing_ok=True)
+        proc = subprocess.Popen(
+            ["bash", str(self.script)],
+            cwd=self.dir,
+            env={
+                "PATH": f"{self.stub_bin}:{os.environ['PATH']}",
+                "SLURM_JOB_ID": "301",
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not ready.exists():
+            time.sleep(0.05)
+        self.assertTrue(ready.exists())
+        proc.send_signal(signal.SIGTERM)
+        _, err = proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 143, err)
+        self.assertTrue(flushed.exists())
+        self.assertFalse(step2.exists())
+
+
+class TestAcceleratorIdProbe(unittest.TestCase):
+    @staticmethod
+    def _varint(val: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = val & 0x7F
+            val >>= 7
+            out.append(b | 0x80 if val else b)
+            if not val:
+                return bytes(out)
+
+    @classmethod
+    def _ld(cls, field: int, data: bytes) -> bytes:
+        return cls._varint((field << 3) | 2) + cls._varint(len(data)) + data
+
+    @classmethod
+    def _resp(cls, chips: list[str | None]) -> bytes:
+        buf = bytearray()
+        for idx, chip in enumerate(chips):
+            entry = bytearray()
+            entry += cls._varint((1 << 3) | 0) + cls._varint(idx)
+            entry += cls._varint((2 << 3) | 1) + b"\x00" * 8
+            if chip is not None:
+                entry += cls._ld(3, chip.encode("utf-8"))
+            entry += cls._varint((4 << 3) | 5) + b"\x00" * 4
+            entry += cls._ld(20, b"ignored")
+            buf += cls._ld(1, bytes(entry))
+        return bytes(buf)
+
+    @staticmethod
+    def _probe_ns() -> dict:
+        ns: dict = {"__name__": "probe"}
+        exec(dyn._ACCELERATOR_IDS_PYTHON, ns)
+        return ns
+
+    def test_decode_and_validate(self):
+        ns = self._probe_ns()
+        decode = ns["_decode_chip_ids"]
+        valid = ns["_valid_chip_ids"]
+        id_a = "A" * 15 + "_-" + "a" * 15
+        id_b = "B" * 30
+        self.assertEqual(decode(b""), [])
+        self.assertEqual(
+            decode(self._resp([id_b, id_a, id_b])), [id_b, id_a, id_b]
+        )
+        self.assertEqual(
+            valid(decode(self._resp([id_b, id_a, id_b]))), [id_a, id_b]
+        )
+        self.assertEqual(decode(self._resp([id_a, None])), [id_a, ""])
+        for bad in (
+            [],
+            ["0", "1"],
+            ["9" * 32],
+            ["short"],
+            [id_a, "1"],
+            [id_a, ""],
+        ):
+            self.assertEqual(valid(bad), [])
+        for raw in (
+            b"\x80",
+            b"\x0a\x05ab",
+            b"\x08",
+            b"\x0b",
+            b"\x00",
+            b"\x11\x00",
+        ):
+            with self.assertRaises(ValueError):
+                decode(raw)
+
+    def test_fetch_retries_and_non_retryable(self):
+        ns = self._probe_ns()
+        fetch = ns["_fetch_accelerator_ids"]
+        id_a = "A" * 30
+
+        class FakeRpcError(Exception):
+            def __init__(self, code):
+                self._code = code
+
+            def code(self):
+                return self._code
+
+        codes = types.SimpleNamespace(
+            UNAVAILABLE="UNAVAILABLE",
+            DATA_LOSS="DATA_LOSS",
+            DEADLINE_EXCEEDED="DEADLINE_EXCEEDED",
+            UNIMPLEMENTED="UNIMPLEMENTED",
+        )
+        seen_opts = []
+        outcomes = iter(
+            [
+                FakeRpcError(codes.UNAVAILABLE),
+                FakeRpcError(codes.DATA_LOSS),
+                self._resp(["0", "1"]),
+                self._resp([]),
+                self._resp([id_a, id_a]),
+            ]
+        )
+
+        class FakeChannel:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def unary_unary(self, method):
+                assert method == "/libtpu.tpunetd.VBARControl/GetHostMetrics"
+
+                def call(req, timeout=None):
+                    assert req == b""
+                    nxt = next(outcomes)
+                    if isinstance(nxt, Exception):
+                        raise nxt
+                    return nxt
+
+                return call
+
+        fake_grpc = types.SimpleNamespace(
+            StatusCode=codes,
+            RpcError=FakeRpcError,
+            insecure_channel=lambda t, options=None: (
+                seen_opts.append((t, options)) or FakeChannel()
+            ),
+        )
+        with (
+            patch.dict(sys.modules, {"grpc": fake_grpc}),
+            patch("time.sleep"),
+        ):
+            self.assertEqual(fetch(budget_sec=5.0), [id_a])
+        self.assertEqual(
+            seen_opts, [("localhost:8353", [("grpc.enable_http_proxy", 0)])]
+        )
+
+        outcomes = iter([FakeRpcError(codes.UNIMPLEMENTED)])
+        with (
+            patch.dict(sys.modules, {"grpc": fake_grpc}),
+            patch("time.sleep") as mock_sleep,
+        ):
+            self.assertEqual(fetch(budget_sec=5.0), [])
+        mock_sleep.assert_not_called()
+
+        with patch.dict(sys.modules, {"grpc": None}):
+            self.assertEqual(fetch(budget_sec=1.0), [])
+
+    def test_script_container_image_and_render_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            img = root / "chs:0.6.sqsh"
+            img.write_text("")
+            s1 = root / "s1.sh"
+            s1.write_text(
+                f"srun --container-image={img} --container-writable\n"
+            )
+            self.assertEqual(_script_container_image(str(s1)), str(img))
+            s2 = root / "s2.sh"
+            s2.write_text("srun --container-image={container_path}\n")
+            self.assertEqual(_script_container_image(str(s2)), "")
+            s3 = root / "s3.sh"
+            s3.write_text("srun echo hi\n")
+            self.assertEqual(_script_container_image(str(s3)), "")
+            exp_dir = root / "exp"
+            exp_dir.mkdir()
+            sbatch = exp_dir / "slurm_experiment_sbatch"
+            sbatch.write_text('. "execute_experiment"\n')
+            (exp_dir / "execute_experiment").write_text(
+                f"srun --container-image={img} --container-writable\n"
+            )
+            self.assertEqual(_script_container_image(str(sbatch)), str(img))
+            rendered = dyn.render_slice_script(
+                [("g", str(s1))],
+                started_marker=str(root / "started"),
+                nodes_dir=str(root / "nodes"),
+                container_image=str(img),
+            )
+            self.assertIn(f"--container-image={img}", rendered)
+            self.assertIn(
+                f"--container-mounts={root / 'nodes'}:{root / 'nodes'}",
+                rendered,
+            )
+            self.assertIn(
+                "env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV", rendered
+            )
+            self.assertLess(
+                rendered.index("touch "), rendered.index("--container-image=")
+            )
+            no_img = dyn.render_slice_script([("g", str(s3))])
+            self.assertNotIn("--container-image=", no_img)
+
+    def test_main_merges_without_clobbering_existing_fields(self):
+        ns = self._probe_ns()
+        id_a = "A" * 30
+        with tempfile.TemporaryDirectory() as tmp:
+            node_file = Path(tmp) / "dyn-0.json"
+            node_file.write_text(
+                json.dumps({"node": "dyn-0", "instance_id": "42"})
+            )
+            ns["_fetch_accelerator_ids"] = lambda: []
+            with (
+                patch.dict(os.environ, {"SLURMD_NODENAME": "dyn-0"}),
+                patch.object(sys, "argv", ["probe", tmp]),
+            ):
+                ns["_main"]()
+            self.assertEqual(
+                json.loads(node_file.read_text()),
+                {"node": "dyn-0", "instance_id": "42"},
+            )
+            ns["_fetch_accelerator_ids"] = lambda: [id_a]
+            with (
+                patch.dict(os.environ, {"SLURMD_NODENAME": "dyn-0"}),
+                patch.object(sys, "argv", ["probe", tmp]),
+            ):
+                ns["_main"]()
+            self.assertEqual(
+                json.loads(node_file.read_text()),
+                {
+                    "node": "dyn-0",
+                    "instance_id": "42",
+                    "accelerator_ids": [id_a],
+                },
+            )
 
 
 if __name__ == "__main__":

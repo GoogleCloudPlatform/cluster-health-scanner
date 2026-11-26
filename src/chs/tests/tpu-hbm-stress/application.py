@@ -35,11 +35,19 @@ class TpuHbmStress(ExecutableApplication):
     name = "tpu-hbm-stress"
     tags("stress", "tpu", "hbm")
 
+    variable(
+        "tpu_run_wrapper",
+        default="",
+        description="Wrapper command for running TPU benchmarks (e.g. srun on Slurm)",
+    )
+
     executable(
         "execute",
         template=[
-            "echo '" + _B64_SCRIPT + "' | base64 -d > tpu_hbm_stress.py",
-            "ACCELERATOR_TYPE={machine_type} CHS_EXPERIMENTAL={chs_experimental} $\\{CHS_PYTHON:-python3\\} tpu_hbm_stress.py",
+            "sh -c \"echo '"
+            + _B64_SCRIPT
+            + "' | base64 -d > tpu_hbm_stress.py\"",
+            "ACCELERATOR_TYPE={machine_type} CHS_EXPERIMENTAL={chs_experimental} {tpu_run_wrapper} $\\{CHS_PYTHON:-python3\\} tpu_hbm_stress.py",
         ],
         use_mpi=False,
     )

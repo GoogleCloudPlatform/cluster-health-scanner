@@ -25,9 +25,8 @@ class TpuTopologyValidator(Validator):
     On Kubernetes, single-host TPU tests support targeting individual nodes with
     --nodes, multi-host TPU tests require whole slices via --nodepools, and
     multi-slice TPU tests require two or more --nodepools of the same topology.
-
-    TPUs are not supported on Slurm; no TPU platform lists the Slurm scheduler,
-    so TestsValidator rejects TPU tests there.
+    On Slurm, discovery enforces whole TPU slices for both individual node
+    names (--nodes) and hostlist ranges (--nodelists).
     """
 
     def validate(self, config: dict[str, Any]) -> list[str]:

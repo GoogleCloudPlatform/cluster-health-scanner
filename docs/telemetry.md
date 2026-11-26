@@ -16,7 +16,7 @@ CHS reports the following metrics (never node names, cluster names, bucket names
 | `ZONE` | GCP zones where the target nodes are located. |
 | `NODE_COUNT` | Total number of nodes targeted in the run. |
 | `IS_TEST_DATA` | Whether the run used a CHS team test project (`true` or `false`). |
-| `TPU_SLICE_TYPE` | TPU slice provisioning type (`static` or `dynamic`) on Kubernetes. |
+| `TPU_SLICE_TYPE` | TPU slice provisioning type (`static` or `dynamic`) on Kubernetes and Slurm. |
 | `TPU_SLICE_TOPOLOGIES` | Number of TPU slices tested per topology (for example `{"2x2x1": 3, "4x4x4": 2}`). |
 | `TPU_NODEPOOL_COUNT` | Number of TPU node pools tested when targeting with `--nodepools`. |
 | `TEST_SUITE` | Name of the test suite run, when `--suite` is used. |

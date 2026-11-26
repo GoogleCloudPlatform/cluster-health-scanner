@@ -62,7 +62,7 @@ class TpuErrorDetector(BasicModifier):
 
     figure_of_merit(
         "TPU Hardware / Driver / Network Error Detected",
-        fom_regex=r"(?i)(?P<hardware_error>.*(TPU device reset|Hardware error|Failed to initialize PJRT client|Failed to initialize PJRT|PjRtClient|ICI link failure|TearDownMesh|STOP_SESSION\s+failed).*)",
+        fom_regex=r"(?i)(?P<hardware_error>.*(TPU device reset|Hardware error|Failed to initialize PJRT client|Failed to initialize PJRT|PjRtClient|ICI link failure|TearDownMesh|STOP_SESSION\s+failed|CHS-PREFLIGHT FAILED).*)",
         group_name="hardware_error",
         units="",
         fom_type=FomType.INFO,

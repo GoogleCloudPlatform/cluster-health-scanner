@@ -43,11 +43,14 @@ from chs.cli import background_cleanup
 from chs.cli import list_formatting
 from chs.protos import bill_of_health_pb2 as pb
 from chs.ramble_manager import RambleManager
+from chs.schedulers import get_scheduler
 from chs.schedulers.base import BaseScheduler, TpuSliceSummary
+from chs.schedulers.slurm import SlurmScheduler
 from chs.utils.k8s_client import KubeError
 from chs.utils.tests import TestsMap as _TestsMap
 
 from tests import k8s_fakes  # noqa: F401
+from tests import slurm_tpu_fixtures as fx
 
 CliRunner = testing.CliRunner
 MOCK_DATETIME = datetime.datetime(2023, 1, 1, 12, 0, 0, 436888)
@@ -176,6 +179,8 @@ class TestCli(unittest.TestCase):
         )
         self.mock_scheduler.get_tpu_slice_summary.return_value = None
         self.mock_scheduler.get_run_metadata.return_value = {}
+        self.mock_scheduler.run_preview_lines.return_value = []
+        self.mock_scheduler.supports_tiered_suites.return_value = True
         self.mock_scheduler.get_nodes_under_test.return_value = ["node1"]
         self.mock_scheduler.find_runs_targeting_nodes.return_value = {}
         self.mock_scheduler.cancel_run.return_value = True
@@ -547,6 +552,8 @@ class TestCli(unittest.TestCase):
             s.find_runs_targeting_nodes.return_value = {}
             s.get_run_metadata.return_value = {}
             s.detect_nodes_hardware.return_value = ["a3-megagpu-8g"]
+            s.run_preview_lines.return_value = []
+            s.supports_tiered_suites.return_value = True
             s.run_preflight_checks.side_effect = (
                 lambda tests=None, *args, **kwargs: tests
             )
@@ -1001,7 +1008,7 @@ class TestCli(unittest.TestCase):
     def test_run_tpu_skips_multi_host_when_no_nodepool(
         self, mock_analyze_action
     ):
-        """Test multi-host TPU tests are skipped when no nodepool is passed."""
+        """Test multi-host TPU tests are skipped on Kubernetes with --nodes."""
         mock_default_dir = "/mocked/workspaces"
         self.mock_app_data.get_workspaces_dir.return_value = mock_default_dir
         self.mock_app_data.get_latest_run_id.return_value = None
@@ -1335,6 +1342,127 @@ class TestCli(unittest.TestCase):
         self.assertEqual(
             self._configured_test_names(), ["tpu-info", "tpu-dcn-collectives"]
         )
+
+    def _use_tpu_catalog(self, scheduler):
+        machine = "ct6e-standard-4t"
+        tests = ["tpu-info", "tpu-collectives"]
+        self.mock_detect_scheduler.return_value = scheduler
+        self.mock_scheduler.name = scheduler
+        self.mock_scheduler.detect_nodes_hardware.return_value = [machine]
+        self.enterContext(
+            mock.patch(
+                "chs.utils.tests.get_all_supported_machine_types",
+                return_value=[machine],
+            )
+        )
+        self.enterContext(
+            mock.patch(
+                "chs.utils.tests.get_all_supported_tests", return_value=tests
+            )
+        )
+        self.enterContext(
+            mock.patch(
+                "chs.utils.tests.get_tests_map",
+                return_value=_TestsMap(data={scheduler: {machine: tests}}),
+            )
+        )
+
+    def test_kubernetes_tpu_nodes_require_pools_for_whole_slices(self):
+        self._use_tpu_catalog("kubernetes")
+        self.mock_scheduler.nodes_arg = "node1"
+        result = self.runner.invoke(
+            cli.cli,
+            ["run", "--tests=tpu-collectives", "--nodes=node1", "-y"],
+            standalone_mode=False,
+        )
+        self.assertIsInstance(result.exception, exceptions.ChsValidationError)
+        self.assertIn("use --nodepools", str(result.exception))
+        self.mock_rm_instance.configure_workspace.assert_not_called()
+
+    def _use_slurm_tpu_cluster(self):
+        self._use_tpu_catalog("slurm")
+        self.mock_get_scheduler.side_effect = get_scheduler
+        self.mock_app_data.get_latest_run_id.return_value = None
+        self.mock_rm_instance.execute_experiments.return_value = ["job1"]
+        self.enterContext(mock.patch("chs.cli._analyze_action"))
+        self.enterContext(
+            mock.patch.object(
+                SlurmScheduler, "_run_slurm_cmd", side_effect=fx.FakeTpuSlurm()
+            )
+        )
+        self.enterContext(
+            mock.patch.object(
+                SlurmScheduler, "_resolve_project_id", return_value="project"
+            )
+        )
+        instances = {
+            n: {"machine_type": "ct6e-standard-4t", "instance_id": str(i)}
+            for i, n in enumerate(fx.V6E_STATIC_NODES)
+        }
+        self.enterContext(
+            mock.patch.object(
+                SlurmScheduler, "_get_instances_info", return_value=instances
+            )
+        )
+
+    def test_named_slurm_nodes_keep_slice_tests_and_preview_only_dynamic_boots(
+        self,
+    ):
+        self._use_slurm_tpu_cluster()
+        for nodeset, layout in (
+            ("v6enodeset", []),
+            ("v6edyn", ["--layout=v6e=2x4"]),
+        ):
+            with self.subTest(nodeset=nodeset):
+                nodes = f"v6e-{nodeset}-0,v6e-{nodeset}-1"
+                result = self.runner.invoke(
+                    cli.cli,
+                    [
+                        "run",
+                        "--tests=tpu-info,tpu-collectives",
+                        "--nodes",
+                        nodes,
+                        *layout,
+                        "-y",
+                    ],
+                    standalone_mode=False,
+                )
+                self.assertEqual(result.exit_code, 0, result.exception)
+                self.assertEqual(
+                    self._configured_test_names(),
+                    ["tpu-info", "tpu-collectives"],
+                )
+                self.assertEqual(
+                    "Boots on v6e-dyn" in result.output, bool(layout)
+                )
+                self.mock_rm_instance.configure_workspace.reset_mock()
+
+    def test_tiered_suite_on_dynamic_slices_fails_before_the_preview(self):
+        self._use_slurm_tpu_cluster()
+        self.mock_load_suite.return_value = {
+            "tests": [
+                {"name": "tpu-info"},
+                {
+                    "name": "tpu-collectives",
+                    "trigger_condition": {"HEALTHY": ["tpu-info"]},
+                },
+            ]
+        }
+        result = self.runner.invoke(
+            cli.cli,
+            [
+                "run",
+                "--suite=standard",
+                "--partitions=v6e-dyn",
+                "--layout=v6e=2x4",
+                "-y",
+            ],
+            standalone_mode=False,
+        )
+        self.assertIsInstance(result.exception, exceptions.ChsValidationError)
+        self.assertIn("requires a non-tiered suite", str(result.exception))
+        self.assertNotIn("CHS Execution Preview", result.output)
+        self.mock_rm_instance.configure_workspace.assert_not_called()
 
     @mock.patch("chs.cli._analyze_action")
     def test_run_tpu_full_cluster_runs_multi_host(self, mock_analyze_action):
@@ -2209,6 +2337,23 @@ class TestCli(unittest.TestCase):
         )
         self.assertNotEqual(result.exit_code, 0)
         self.mock_get_scheduler.assert_not_called()
+
+    def test_run_command_rejects_layout_off_slurm(self):
+        for scheduler in ("kubernetes", "standalone"):
+            with self.subTest(scheduler=scheduler):
+                result = self.runner.invoke(
+                    cli.cli,
+                    [
+                        "run",
+                        "--scheduler",
+                        scheduler,
+                        "--layout=tpu7x=2x2x2",
+                        "-y",
+                    ],
+                )
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertIn("--layout is a Slurm option", result.output)
+                self.mock_get_scheduler.assert_not_called()
 
     @mock.patch("chs.cli._analyze_action")
     def test_run_command_custom_run_id(self, mock_analyze_action):
@@ -4318,6 +4463,8 @@ class TestCli(unittest.TestCase):
         mock_scheduler.find_runs_targeting_nodes.return_value = {}
         mock_scheduler.get_run_metadata.return_value = {}
         mock_scheduler.detect_nodes_hardware.return_value = ["a3-megagpu-8g"]
+        mock_scheduler.run_preview_lines.return_value = []
+        mock_scheduler.supports_tiered_suites.return_value = True
         mock_scheduler.run_preflight_checks.side_effect = (
             lambda tests=None, *args, **kwargs: tests
         )
@@ -4388,6 +4535,8 @@ class TestCli(unittest.TestCase):
         mock_scheduler.get_nodes_under_test.return_value = ["node1"]
         mock_scheduler.filter_partial_tpu_slices.return_value = ["node1"]
         mock_scheduler.detect_nodes_hardware.return_value = ["a3-megagpu-8g"]
+        mock_scheduler.run_preview_lines.return_value = []
+        mock_scheduler.supports_tiered_suites.return_value = True
         mock_scheduler.find_runs_targeting_nodes.return_value = {}
         mock_scheduler.run_preflight_checks.return_value = [{"name": "test1"}]
         mock_scheduler.setup_scheduler_resources.return_value = [

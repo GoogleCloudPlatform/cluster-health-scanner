@@ -376,9 +376,6 @@ class SchedulerPlanTest(unittest.TestCase):
         self.addCleanup(logging.disable, logging.root.manager.disable)
         logging.disable(logging.CRITICAL)
         self.enterContext(
-            patch.object(SlurmScheduler, "_boots_dynamic_slices", True)
-        )
-        self.enterContext(
             patch.object(
                 SlurmScheduler, "_resolve_project_id", return_value="test-proj"
             )
@@ -417,6 +414,25 @@ class SchedulerPlanTest(unittest.TestCase):
         summary = scheduler.get_tpu_slice_summary(_DYN_PAIR)
         self.assertEqual(
             (summary.slice_type, summary.topologies), ("dynamic", {"2x2x2": 1})
+        )
+        self.assertFalse(scheduler.supports_tiered_suites())
+
+    def test_preview_counts_powering_down_nodes_and_rounds_up_budget(self):
+        fake = FakeDynamicSlurm(
+            sinfo=_DYNAMIC_SINFO.replace("idle~", "idle%", 1),
+            partitions=CHSTPU7X_PARTITIONS.replace("1200", "1201"),
+        )
+        scheduler = self.scheduler(
+            fake, partitions="tpu-dyn", layout="tpu7x=2x2x2"
+        )
+        scheduler.resolve_raw_nodes()
+        self.assertEqual(
+            scheduler.run_preview_lines(),
+            [
+                "Boots on tpu-dyn: 1 x tpu7x=2x2x2 (2 VMs) on nodeset "
+                "tpudynnodeset; up to 36 min",
+                "Partition tpu-dyn: 2 of 2 dynamic TPU slots idle",
+            ],
         )
 
     def test_dynamic_targets_require_layout_and_explicit_targeting(self):
@@ -469,6 +485,8 @@ class SchedulerPlanTest(unittest.TestCase):
                 s = self.scheduler(FakeDynamicSlurm(sinfo=sinfo), **kwargs)
                 self.assertEqual(s.resolve_raw_nodes(), expected)
                 self.assertEqual(s._dynamic_plan, [])
+                self.assertEqual(s.run_preview_lines(), [])
+                self.assertTrue(s.supports_tiered_suites())
                 if label == "plain mixed":
                     self.assertIn("tpu_dynamic", s.node_skip_reasons[_DYN0])
                     self.assertIn("tpu-dyn", s.node_skip_reasons[_DYN0])
@@ -575,6 +593,18 @@ class SchedulerPlanTest(unittest.TestCase):
             scheduler.detect_nodes_hardware(nodes), ["tpu7x-standard-4t"]
         )
 
+        self.assertEqual(
+            scheduler.run_preview_lines(),
+            [
+                "Boots on tpu-dyn: 1 x tpu7x=2x2x2 (2 VMs) on nodeset "
+                "tpudynnodeset; up to 35 min",
+                "Partition tpu-dyn: 2 of 2 dynamic TPU slots idle",
+                "Boots on dyn: 1 x tpu7x=2x2x2 (2 VMs) on nodeset dyna; "
+                "2 x tpu7x=2x2x2 (2 VMs) on nodeset dynb; up to 20 min",
+                "Partition dyn: 6 of 6 dynamic TPU slots idle",
+            ],
+        )
+
         s_named = self.scheduler(
             multi, nodes=f"{_DYN0},c-dyna-0", layout="tpu7x=2x2x1"
         )
@@ -582,6 +612,11 @@ class SchedulerPlanTest(unittest.TestCase):
         self.assertEqual(
             [(p.partition, p.nodes) for p in s_named._dynamic_plan],
             [("tpu-dyn", (_DYN0,)), ("dyn", ("c-dyna-0",))],
+        )
+        self.assertEqual(
+            s_named.run_preview_lines()[0],
+            "Boots on tpu-dyn: 1 x tpu7x=2x2x1 (1 VM) on nodeset "
+            "tpudynnodeset; up to 35 min",
         )
 
     def test_multiple_dynamic_partitions_overlap_small_and_mixed_types(self):
@@ -749,14 +784,7 @@ class SchedulerPlanTest(unittest.TestCase):
         s_static = self.scheduler(broken, partitions="tpu")
         self.assertEqual(s_static.resolve_raw_nodes(), _STATIC4)
 
-    def test_disabled_and_validation_errors(self):
-        with patch.object(SlurmScheduler, "_boots_dynamic_slices", False):
-            self._assert_err(
-                "Dynamic TPU slices are not enabled yet",
-                partitions="tpu-dyn",
-                layout="tpu7x=2x2x2",
-            )
-
+    def test_validation_errors(self):
         for kwargs, msg in (
             (
                 {"partitions": "tpu,tpu-dyn", "layout": "tpu7x=2x2x2"},

@@ -8,8 +8,10 @@ Run `chs list machine-types` to view supported machine types in the terminal, an
 
 | Machine type | Accelerator | Kubernetes | Slurm | Standalone |
 | --- | --- | --- | --- | --- |
-| `ct6e-standard-4t` | TPU v6e (Trillium) | Yes | No | Yes |
-| `tpu7x-standard-4t` | TPU7x (Ironwood) | Yes | No | Yes |
+| `ct6e-standard-4t` | TPU v6e (Trillium) | Yes | Yes | Yes |
+| `tpu7x-standard-4t` | TPU7x (Ironwood) | Yes | Yes | Yes |
+
+On [Slurm](../../../README.md#tpu-on-slurm), all TPU tests require complete slices.
 
 ### GPU
 

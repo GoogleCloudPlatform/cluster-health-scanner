@@ -31,6 +31,10 @@ defaults:
   standalone:
     variables:
       runtime: tpu
+  slurm:
+    modifiers:
+    - name: pyxis-enroot
+    - name: tpu-slurm-device-check
 machines:
   tpu7x-standard-4t:
     variables:

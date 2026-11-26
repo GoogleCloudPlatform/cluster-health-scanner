@@ -39,6 +39,7 @@ def get_scheduler(scheduler: str, **kwargs) -> BaseScheduler:
             partitions=kwargs.get("partitions"),
             nodepools=kwargs.get("nodepools"),
             superslice=kwargs.get("superslice", False),
+            layout=kwargs.get("layout"),
         )
     if scheduler == "kubernetes":
         return KubernetesScheduler(

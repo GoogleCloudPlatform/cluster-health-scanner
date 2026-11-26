@@ -22,6 +22,14 @@ from chs.testkit import context as testkit_context
 from chs.testkit import loader
 from chs.testkit.spec import build_test_request
 
+TPU_SRUN_ARGS = (
+    "-n {n_ranks} --cpu-bind=none --wait=60 --kill-on-bad-exit=1 "
+    "--container-image={container_path} "
+    "--container-mounts=/dev/vfio:/dev/vfio,"
+    "{experiment_run_dir}:{experiment_run_dir} "
+    "--container-workdir={experiment_run_dir} --container-writable"
+)
+
 V6E_INVENTORY = {
     "nodes": ["v6e-a-0", "v6e-a-1", "v6e-b-0"],
     "tpu_slices": {"a-0": ["v6e-a-0", "v6e-a-1"], "b-0": ["v6e-b-0"]},
@@ -75,7 +83,8 @@ class SlurmTpuNodeJobsTest(unittest.TestCase):
         )
         self.assertEqual(
             variables["srun_args"],
-            "-N 1 -w {node} --gres=tpu:{tpu_chips_per_node} --time=18",
+            "-N 1 -w {node} --gres=tpu:{tpu_chips_per_node} --time=18 "
+            + TPU_SRUN_ARGS,
         )
 
     def test_no_nodes_means_no_job(self):
@@ -118,7 +127,8 @@ class SlurmTpuSliceJobsTest(unittest.TestCase):
         )
         self.assertEqual(
             variables["srun_args"],
-            "-N 2 -w t-0,t-1 --gres=tpu:{tpu_chips_per_node} --time=18",
+            "-N 2 -w t-0,t-1 --gres=tpu:{tpu_chips_per_node} --time=18 "
+            + TPU_SRUN_ARGS,
         )
         self.assertNotIn(
             "MY_NODE_NAME", specs[0].context.get("env_vars", {}).get("set", {})

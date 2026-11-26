@@ -27,3 +27,8 @@ defaults:
     - name: tpu-node-local-init
     variables:
       container_image: '{chs_image}'
+  slurm:
+    modifiers:
+    - name: pyxis-enroot
+    - name: tpu-slurm-device-check
+    - name: tpu-node-local-init

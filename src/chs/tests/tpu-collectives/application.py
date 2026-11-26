@@ -53,11 +53,17 @@ class TpuCollectives(ExecutableApplication):
         description="Optional Driver Escape overrides injected before execution",
     )
 
+    variable(
+        "tpu_run_wrapper",
+        default="",
+        description="Wrapper command for running TPU benchmarks (e.g. srun on Slurm)",
+    )
+
     executable(
         "execute",
         template=[
             "printf '%b' '{benchmarks_yaml_escaped}' | tee {config_file}",
-            'set -o pipefail; {driver_escape_overrides} env PYTHONUNBUFFERED=1 tpums benchmark run-config {config_file} 2>&1 | sed "s/^/HOST $\\{MY_NODE_NAME:-$(hostname)\\} ({dtype}): /"',
+            """{driver_escape_overrides} {tpu_run_wrapper} bash -c 'set -o pipefail; env PYTHONUNBUFFERED=1 tpums benchmark run-config {config_file} 2>&1 | sed "s/^/HOST $\\{MY_NODE_NAME:-$(hostname)\\} ({dtype}): /"'""",
         ],
         use_mpi=False,
     )

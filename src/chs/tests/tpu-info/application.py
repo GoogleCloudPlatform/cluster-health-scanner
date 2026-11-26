@@ -36,13 +36,19 @@ class TpuInfo(ExecutableApplication):
     maintainers("simrankaurb")
     tags("diagnostics", "tpu")
 
+    variable(
+        "tpu_run_wrapper",
+        default="",
+        description="Wrapper command for running TPU benchmarks (e.g. srun on Slurm)",
+    )
+
     executable(
         "execute",
         template=[
-            f"echo '{_B64_SCRIPT}' | base64 -d > tpu_inventory.py",
-            "$\\{CHS_PYTHON:-python3\\} tpu_inventory.py",
+            f"sh -c \"echo '{_B64_SCRIPT}' | base64 -d > tpu_inventory.py\"",
+            "{tpu_run_wrapper} $\\{CHS_PYTHON:-python3\\} tpu_inventory.py",
         ],
-        use_mpi=True,
+        use_mpi=False,
     )
     workload("local", executables=["execute"])
 

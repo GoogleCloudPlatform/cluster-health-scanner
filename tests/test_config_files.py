@@ -15,6 +15,7 @@
 """Consistency checks on the shipped platform, config and threshold files."""
 
 import collections
+import itertools
 import pathlib
 import unittest
 
@@ -28,9 +29,12 @@ from chs.testkit import thresholds as chs_thresholds
 PLATFORMS_DIR = pathlib.Path(chs_config.PLATFORMS_ROOT)
 TESTS_DIR = pathlib.Path(chs_config.TESTS_ROOT)
 
+TPU_MACHINES = ("ct6e-standard-4t", "tpu7x-standard-4t")
+
 SCHEDULER_ONLY_MODIFIERS = {
     "gpu-persistence-mode": {"kubernetes", "standalone"},
     "pyxis-enroot": {"slurm"},
+    "tpu-slurm-device-check": {"slurm"},
 }
 
 SCHEDULERS = set(chs_config.SCHEDULERS)
@@ -98,12 +102,25 @@ class PlatformFilesTest(unittest.TestCase):
 
         self.assertEqual(on_disk, declared)
 
-    def test_no_tpu_test_runs_on_slurm(self):
-        """TPUs are supported on Kubernetes and standalone, not on Slurm."""
-        for test_name, machine, scheduler in _supported_combinations():
-            with self.subTest(test=test_name, machine=machine):
-                if resources.is_tpu(machine):
-                    self.assertNotEqual(scheduler, "slurm")
+    def test_slurm_tpu_support_matrix(self):
+        common = {
+            "tpu-collectives",
+            "tpu-compute-stress",
+            "tpu-gemm",
+            "tpu-hbm",
+            "tpu-hbm-stress",
+            "tpu-host-device",
+            "tpu-info",
+            "tpu-network-stress",
+        }
+        expected = set(itertools.product(common, TPU_MACHINES))
+        expected.add(("tpu-gemm-pulse", "tpu7x-standard-4t"))
+        actual = {
+            (test, machine)
+            for test, machine, scheduler in _supported_combinations()
+            if scheduler == "slurm" and resources.is_tpu(machine)
+        }
+        self.assertEqual(actual, expected)
 
 
 class TestConfigFilesTest(unittest.TestCase):
@@ -222,20 +239,56 @@ class ResolveShippedFilesTest(unittest.TestCase):
                 )
 
     def test_tpu_env_modifier_stays_on_cluster_schedulers(self):
-        for test_name, schedulers in (
-            ("tpu-info", ("kubernetes",)),
-            ("tpu-compute-stress", ("kubernetes",)),
-            ("tpu-hbm-stress", ("kubernetes",)),
+        tests = ("tpu-info", "tpu-compute-stress", "tpu-hbm-stress")
+        for test, machine, scheduler in itertools.product(
+            tests, TPU_MACHINES, ("kubernetes", "slurm")
         ):
-            for scheduler in schedulers:
-                resolved = chs_config.resolve_test(
-                    test_name, "tpu7x-standard-4t", scheduler
+            with self.subTest(test=test, machine=machine, scheduler=scheduler):
+                resolved = chs_config.resolve_test(test, machine, scheduler)
+                self.assertIn(
+                    "tpu-node-local-init",
+                    {m["name"] for m in resolved["modifiers"]},
                 )
-                with self.subTest(test=test_name, scheduler=scheduler):
-                    self.assertIn(
-                        "tpu-node-local-init",
-                        {m["name"] for m in resolved.get("modifiers", [])},
-                    )
+
+    def test_slurm_tpu_tests_use_the_wrapper(self):
+        for app in TESTS_DIR.glob("tpu-*/*.py"):
+            with self.subTest(app=app):
+                self.assertNotRegex(app.read_text(), r"\bsrun\s+[-{$]")
+        slurm_tpu_tests = set()
+        for test_name, machine, scheduler in _supported_combinations():
+            if scheduler != "slurm" or not resources.is_tpu(machine):
+                continue
+            slurm_tpu_tests.add(test_name)
+            with self.subTest(test=test_name, machine=machine):
+                resolved = chs_config.resolve_test(
+                    test_name, machine, scheduler
+                )
+                variables = resolved["variables"]
+                self.assertEqual(
+                    variables["container_name"], "{chs_container_name}"
+                )
+                self.assertEqual(
+                    variables["container_uri"], "{chs_container_uri}"
+                )
+                wrapper = variables["tpu_run_wrapper"]
+                self.assertTrue(
+                    wrapper.startswith(
+                        "bash chs_tpu_srun.sh {srun_args} /bin/bash -c "
+                    ),
+                    wrapper,
+                )
+                self.assertIn("CHS_POD_NODE:$SLURMD_NODENAME", wrapper)
+                self.assertIn(
+                    "bash chs_tpu_device_check.sh "
+                    '{tpu_vfio_devices_per_node} && exec "$@"',
+                    wrapper,
+                )
+                if test_name == "tpu-compute-stress":
+                    self.assertIn("max_p_state", variables)
+        for test_name in sorted(slurm_tpu_tests):
+            app = TESTS_DIR / test_name / "application.py"
+            with self.subTest(test=test_name, app=app):
+                self.assertIn("{tpu_run_wrapper}", app.read_text())
 
     def test_scheduler_only_modifiers_stay_on_their_scheduler(self):
         for test_name, machine, scheduler in _supported_combinations():
@@ -244,6 +297,9 @@ class ResolveShippedFilesTest(unittest.TestCase):
             with self.subTest(
                 test=test_name, machine=machine, scheduler=scheduler
             ):
+                if scheduler == "slurm" and resources.is_tpu(machine):
+                    self.assertIn("pyxis-enroot", names)
+                    self.assertIn("tpu-slurm-device-check", names)
                 for name, only_on in SCHEDULER_ONLY_MODIFIERS.items():
                     if scheduler not in only_on:
                         self.assertNotIn(name, names)

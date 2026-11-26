@@ -26,7 +26,11 @@ defaults:
     variables:
       container_image: '{chs_image}'
       job_template: job_standard.yaml.tpl
-      mpi_command: ''
   standalone:
     variables:
       runtime: tpu
+  slurm:
+    modifiers:
+    - name: pyxis-enroot
+    - name: tpu-slurm-device-check
+    - name: tpu-node-local-init

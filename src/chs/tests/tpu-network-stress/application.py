@@ -44,17 +44,23 @@ class TpuNetworkStress(ExecutableApplication):
         default="1024",
         description="Payload size in MB for the network stress test.",
     )
+
     variable(
         "num_iters",
         default="1000",
         description="Number of iterations for the ppermute data swap.",
     )
+    variable(
+        "tpu_run_wrapper",
+        default="",
+        description="Wrapper command for running TPU benchmarks (e.g. srun on Slurm)",
+    )
 
     executable(
         "execute",
         template=[
-            f"echo '{_B64_SCRIPT}' | base64 -d > tpu_network_stress.py",
-            "PAYLOAD_SIZE_MB={payload_size_mb} NUM_ITERATIONS={num_iters} $\\{CHS_PYTHON:-python3\\} tpu_network_stress.py",
+            f"sh -c \"echo '{_B64_SCRIPT}' | base64 -d > tpu_network_stress.py\"",
+            "PAYLOAD_SIZE_MB={payload_size_mb} NUM_ITERATIONS={num_iters} {tpu_run_wrapper} $\\{CHS_PYTHON:-python3\\} tpu_network_stress.py",
         ],
         use_mpi=False,
     )

@@ -63,3 +63,31 @@ In standalone mode on a TPU VM, CHS runs the TPU tests from its own Python envir
 ## chs configure storage gcs fails
 
 The bucket must already exist and the active identity must have write access to it. CHS does not create buckets.
+
+## This Slurm cluster has TPU nodes, but ... do not include 'tpu'
+
+Check `scontrol show config`. Both `JobSubmitPlugins` and `GresTypes` must include `tpu`. See [TPU on Slurm](../README.md#tpu-on-slurm).
+
+## TPU slice ... is incomplete
+
+CHS skips the entire static slice, including single-host tests. Target every node in the slice and wait until all are idle. If CHS can't identify the slice, check `scontrol show topoconf` and `sinfo -N -o '%N|%P|%t|%f|%G'`. One eligible partition must hold the whole block. Its nodes must agree on TPU type, chips per node and shape feature (for example `v6e_2x4`), and the chip count must match the shape.
+
+## Dynamic TPU partition(s) ... require `--layout=<type>=<shape>`
+
+A plain `chs run` skips dynamic TPUs or stops if only dynamic TPUs are available. Specify a [target and layout](../README.md#dynamic-tpu-nodesets), for example `chs run --partitions tpu-dyn --layout v6e=2x4`. Match the TPU type in the Slurm GRES and choose a supported shape that fits within one nodeset. Omit `--layout` on static partitions.
+
+## No TPU slice came up
+
+If no slice starts, CHS exits without a report. If others start, look for `DEADLINE` on tests whose slice failed to start.
+
+- `NOT_SCHEDULED`: Check the reported Slurm reason or `AdminComment` for partition, account or QOS limits, or `squeue -p <partition>` if nodes are busy. On dynamic partitions, check quota and capacity if VM creation failed or the job was requeued at `ResumeTimeout`.
+
+Static partitions allow 5 minutes (`BOOT_MARGIN_SEC = 300` s) for a slice job to start. Dynamic partitions allow `SuspendTimeout + ResumeTimeout + 5` minutes (defaults: `ResumeTimeout = 1200` s, `SuspendTimeout = 0` s, so 25 minutes), with no separate busy-wait grace period. Each slice job requests 35 minutes for `lite`, 59 for `standard` or 92 for `--tests` (including setup); Slurm enforces partition `MaxTime`. After cancellation during boot, nodes may stay in `idle#` until `ResumeTimeout`.
+
+## Enroot can't start the CHS container on TPU7x Slurm nodes
+
+On Ubuntu 24.04, ask the cluster administrator to check whether AppArmor allows Enroot to create unprivileged user namespaces.
+
+## CHS-PREFLIGHT FAILED in the log of a TPU test on Slurm
+
+Each host must open at least 4 VFIO devices on v6e or 8 on TPU7x through either `/dev/vfio/devices` with `/dev/iommu` or `/dev/vfio/<N>` with `/dev/vfio/vfio`. If too few devices appear, check the TPU driver and `/dev/vfio` mount. If devices appear but cannot be opened, check permissions, Slurm device restrictions and other processes using the TPUs. A limited memlock triggers a warning, not a failed check.

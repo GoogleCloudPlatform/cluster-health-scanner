@@ -117,6 +117,16 @@ class TestTpuErrorDetector(unittest.TestCase):
 
     def test_hardware_regex(self):
         regex = self.hardware_regex
+        failure = "HOST tpu-0: CHS-PREFLIGHT FAILED host=tpu-0: found 0 VFIO"
+        match = re.match(regex, failure)
+        self.assertIsNotNone(match)
+        self.assertEqual(match["hardware_error"], failure)
+        self.assertFalse(
+            re.match(regex, "CHS-PREFLIGHT host=tpu-0 expected=8 memlock=64")
+        )
+        self.assertFalse(
+            re.match(regex, "CHS-PREFLIGHT WARNING host=tpu-0: memlock limit")
+        )
         self.assertTrue(re.match(regex, "TPU device reset"))
         self.assertTrue(re.match(regex, "Hardware error occurred"))
         self.assertTrue(re.match(regex, "Failed to initialize PJRT client"))

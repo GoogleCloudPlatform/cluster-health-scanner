@@ -818,7 +818,6 @@ class SlurmTpuSchedulerTest(unittest.TestCase):
         self.assertEqual(config["GresTypes"], "gpu,tpu")
         fake = fx.FakeTpuSlurm()
         scheduler = self.scheduler(fake, partitions="v6e")
-        scheduler._boots_dynamic_slices = True
         self.assertEqual(scheduler.get_nodes_under_test(), V6E_2X4_NODES)
         self.assertEqual(scheduler.get_cluster_name(), "v6e")
         self.assertEqual(len(fake.commands("scontrol", "show", "config")), 1)
@@ -917,7 +916,8 @@ class SlurmTpuSchedulerTest(unittest.TestCase):
             fx.FakeTpuSlurm(sinfo=fx.V6E_SINFO + fx.GPU_SINFO), layout="v6e=2x4"
         )
         with self.assertRaisesRegex(
-            ex.ChsValidationError, "Dynamic TPU slices are not enabled yet"
+            ex.ChsValidationError,
+            r"Dynamic TPU partition\(s\) v6e-dyn require --partitions/--nodes",
         ):
             s.resolve_raw_nodes()
 
@@ -982,6 +982,11 @@ class SlurmTpuSchedulerTest(unittest.TestCase):
             (variables["nodes"], variables["tcp_interfaces"]), ([], "")
         )
         self.assertEqual(
+            variables["chs_container_uri"],
+            "docker://us-docker.pkg.dev#gce-ai-infra/chs/chs:0.6.0",
+        )
+        self.assertEqual(variables["chs_container_name"], "chs:0.6.0")
+        self.assertEqual(
             inv,
             {
                 "nodes": [f"tpu7x-tpunodeset-{i}" for i in range(4)],
@@ -1036,11 +1041,50 @@ class SlurmTpuSchedulerTest(unittest.TestCase):
         self.assertEqual(
             (variables["tcp_interfaces"], variables["nodes"]), ("enp0s1", [])
         )
+        self.assertNotIn("chs_container_uri", variables)
+        self.assertNotIn("ENROOT_TEMP_PATH", gpu_sched.get_extra_env())
         with open(os.path.join(self.config_dir, "chs_inventory.json")) as f:
             self.assertEqual(
                 json.load(f),
                 {"nodes": ["a3u-a3unodeset-0", "a3u-a3unodeset-1"]},
             )
+
+    def test_tpu_enroot_temp_directory_and_overrides(self):
+        default = os.path.join(self.tmp, str(os.getuid()), "tmp")
+        mine = os.path.join(self.tmp, "mine")
+        for override, expected in (
+            (None, default),
+            ("", default),
+            (mine, mine),
+            (os.path.relpath(mine), mine),
+        ):
+            with (
+                self.subTest(override=override),
+                patch.dict(
+                    os.environ, ENROOT_BASE=os.path.join(self.tmp, "enroot")
+                ),
+                patch("tempfile.gettempdir", return_value=self.tmp),
+                patch("chs.image.get_version", return_value="0.6.0"),
+            ):
+                for key in (
+                    "ENROOT_RUNTIME_PATH",
+                    "ENROOT_CACHE_PATH",
+                    "ENROOT_TEMP_PATH",
+                ):
+                    os.environ.pop(key, None)
+                if override is not None:
+                    os.environ["ENROOT_TEMP_PATH"] = override
+                scheduler = self.scheduler(fx.FakeTpuSlurm())
+                with patch.object(scheduler, "get_topology", return_value={}):
+                    scheduler.write_ramble_config(
+                        self.config_dir,
+                        [{"name": "tpu-info"}],
+                        "ct6e-standard-4t",
+                    )
+                self.assertEqual(
+                    scheduler.get_extra_env()["ENROOT_TEMP_PATH"], expected
+                )
+                self.assertTrue(os.path.isdir(expected))
 
     def test_slice_summary_busy_skip_reasons_and_edge_helpers(self):
         s = self.scheduler(fx.FakeTpuSlurm())
