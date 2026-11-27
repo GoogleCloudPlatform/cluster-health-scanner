@@ -703,7 +703,7 @@ class TestPdfBillOfHealth(unittest.TestCase):
             "Error logged",
             "Warning logged",
         ]
-        assert hosts["j-1"].status == "INCOMPLETE"
+        assert hosts["j-1"].status == "DEGRADED"
         assert [p.text for p in hosts["j-1"].cells[0]] == [
             "FAILED TO EXECUTE",
             "Error logged",
@@ -720,6 +720,54 @@ class TestPdfBillOfHealth(unittest.TestCase):
             assert text.index("Per-host results") < text.index(
                 "Potential errors and warnings"
             )
+
+    def test_sdc_keeps_passing_metric_visible_in_red_and_shows_error_when_empty(
+        self,
+    ):
+        boh = _new_boh("sdc-pdf", "v6e-4")
+        # Host 0: passing bandwidth AND SDC -> stays visible in red.
+        r0 = _add_result(boh, "tpu-network-stress", ["s-0"], test_level="check")
+        m0 = r0.metrics.add(key="Bandwidth", unit="GB/s")
+        m0.value.number_value = 154.03
+        m0.metadata.fields["context"].string_value = "s-0"
+        m0.validation_criteria.name = "Bandwidth"
+        m0.validation_criteria.comparator = pb.COMPARATOR_GTE
+        m0.validation_criteria.expected_value.number_value = 100.0
+        m0.validation_criteria.result_status = pb.RESULT_STATUS_SUCCESS
+        e0 = r0.metrics.add(key="TPU SDC Error Detected")
+        e0.value.string_value = "SDC (Bit flips) Detected"
+        e0.metadata.fields["context"].string_value = "s-0"
+
+        # Host 1: SDC with no measured metric -> ERROR DETECTED in red.
+        r1 = _add_result(
+            boh,
+            "tpu-network-stress",
+            ["s-1"],
+            test_level="check",
+            status=pb.RESULT_STATUS_FAILED,
+        )
+        e1 = r1.metrics.add(key="TPU SDC Error Detected")
+        e1.value.string_value = "SDC (Bit flips) Detected"
+        e1.metadata.fields["context"].string_value = "s-1"
+
+        rep = builder.build_report(boh, {"s-0": ["c0"], "s-1": ["c1"]}, [])
+        hosts = {r.name: r for r in rep.sections[0].hosts}
+        assert hosts["s-0"].status == "DEGRADED"
+        assert [(p.text, p.degraded) for p in hosts["s-0"].cells[0]] == [
+            ("154.03", True),
+            ("Error logged", True),
+        ]
+        assert hosts["s-1"].status == "DEGRADED"
+        assert [(p.text, p.degraded) for p in hosts["s-1"].cells[0]] == [
+            ("ERROR DETECTED", True),
+            ("Error logged", True),
+        ]
+        chart_bars = {
+            p.label: (p.value, p.text, p.degraded)
+            for p in rep.sections[0].charts[0].points
+        }
+        assert chart_bars["s-0"] == (154.03, "154.03", True)
+        assert chart_bars["s-1"] == (None, "ERROR DETECTED", True)
 
     def test_ramble_manager_pdf_save_and_upload_are_non_blocking(self):
         ramble_dir = self.tmp_path / "share" / "ramble"

@@ -280,7 +280,7 @@ def main():
 
     if sdc_detected:
         logging.error(
-            f"NODE:{node_name} EVENT:STRESS_FAIL. TPU devices failed SDC check"
+            f"NODE:{node_name} EVENT:STRESS_FAIL. SDC (Bit flips) Detected"
         )
     else:
         logging.info(

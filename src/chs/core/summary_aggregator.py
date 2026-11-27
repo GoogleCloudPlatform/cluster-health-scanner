@@ -18,6 +18,7 @@ import os
 import re
 import datetime
 from dataclasses import dataclass, field
+from chs.boh_generator import NodeContextMatcher
 from chs.protos import bill_of_health_pb2 as pb
 from chs.core import report_data
 from chs.core.plugin_manager import PluginManager
@@ -203,37 +204,51 @@ def aggregate_boh_summary(
                 test_nodes.add(t.node_name)
 
         for res in unfiltered_results:
-            for m in res.metrics:
-                if (
-                    m.key.endswith("Error Detected")
-                    or m.key.endswith("Failure Detected")
-                    or "Warning" in m.key
-                ):
-                    val = ""
-                    if m.value.HasField("string_value"):
-                        val = m.value.string_value
-                    elif m.value.HasField("bool_value"):
-                        val = str(m.value.bool_value)
+            event_metrics = [
+                m for m in res.metrics if report_data.is_event_metric(m)
+            ]
+            if not event_metrics:
+                continue
+            target_nodes = [t.node_name for t in res.target_resources]
+            matcher = (
+                NodeContextMatcher(set(target_nodes))
+                if len(target_nodes) > 1
+                else None
+            )
+            reported: set[tuple[str, str]] = set()
+            for m in event_metrics:
+                event_nodes = report_data.metric_target_nodes(
+                    m, target_nodes, matcher
+                )
 
-                    is_warn = "Warning" in m.key
-                    err_type = "WARNING" if is_warn else "FAIL"
+                val = ""
+                if m.value.HasField("string_value"):
+                    val = m.value.string_value
+                elif m.value.HasField("bool_value"):
+                    val = str(m.value.bool_value)
 
-                    category = re.sub(
-                        r"(?i)\s*(error|failure|warning)\s*detected",
-                        "",
-                        m.key,
-                    ).strip()
+                is_warn = "Warning" in m.key
+                err_type = "WARNING" if is_warn else "FAIL"
 
-                    for t in res.target_resources:
-                        errors_and_warnings.append(
-                            HardErrorEvent(
-                                type=err_type,
-                                category=category,
-                                message=val,
-                                node=t.node_name,
-                                test=display_name,
-                            )
+                category = re.sub(
+                    r"(?i)\s*(error|failure|warning)\s*detected",
+                    "",
+                    m.key,
+                ).strip()
+
+                for node_name in event_nodes:
+                    if (node_name, m.key) in reported:
+                        continue
+                    reported.add((node_name, m.key))
+                    errors_and_warnings.append(
+                        HardErrorEvent(
+                            type=err_type,
+                            category=category,
+                            message=val,
+                            node=node_name,
+                            test=display_name,
                         )
+                    )
 
         test_nodes_count = len(test_nodes)
         is_pairwise = "pairwise" in canonical_name.lower()

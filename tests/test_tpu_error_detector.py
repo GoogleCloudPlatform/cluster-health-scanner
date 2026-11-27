@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ast
+import os
 import re
 import unittest
 
@@ -40,6 +42,7 @@ class TestTpuErrorDetector(unittest.TestCase):
         # Extract regexes
         cls.oom_regex = cls.extract_regex("TPU OOM Error Detected")
         cls.host_mem_regex = cls.extract_regex("Host Memory Error Detected")
+        cls.sdc_regex = cls.extract_regex("TPU SDC Error Detected")
         cls.hardware_regex = cls.extract_regex(
             "TPU Hardware / Driver / Network Error Detected"
         )
@@ -82,32 +85,11 @@ class TestTpuErrorDetector(unittest.TestCase):
         )
         self.assertFalse(re.match(regex, "Memory usage is 10%"))
 
-    def test_hardware_regex(self):
-        regex = self.hardware_regex
-        self.assertTrue(re.match(regex, "TPU device reset"))
-        self.assertTrue(re.match(regex, "Hardware error occurred"))
-        self.assertTrue(re.match(regex, "Failed to initialize PJRT client"))
-        self.assertTrue(re.match(regex, "PjRtClient initialization failed"))
-        self.assertTrue(re.match(regex, "Collective operation timed out"))
-        self.assertTrue(re.match(regex, "ICI link failure detected"))
-        self.assertTrue(re.match(regex, "ERROR: libtpu not found."))
+    def test_sdc_regex(self):
+        regex = self.sdc_regex
         self.assertTrue(
             re.match(
-                regex,
-                "PermissionError: [Errno 13] Permission denied: '/dev/vfio/0'",
-            )
-        )
-        self.assertTrue(
-            re.match(
-                regex,
-                "PermissionError: [Errno 13] Permission denied: '/dev/accel0'",
-            )
-        )
-        self.assertTrue(
-            re.match(
-                regex,
-                "Check failed: vf_helper_->TearDownMesh() is OK "
-                "(INTERNAL: GRPC_ERROR error message: STOP_SESSION failed",
+                regex, "Host: n1 | Axis: X | FAILED: SDC (Bit flips) Detected"
             )
         )
         self.assertTrue(
@@ -128,6 +110,39 @@ class TestTpuErrorDetector(unittest.TestCase):
                 "ERROR:root:Degenerate chain result (inf/NaN or all zeros)",
             )
         )
+        self.assertTrue(
+            re.match(regex, "ERROR:root:Degenerate result detected")
+        )
+        self.assertFalse(re.match(regex, "TPU initialized successfully"))
+
+    def test_hardware_regex(self):
+        regex = self.hardware_regex
+        self.assertTrue(re.match(regex, "TPU device reset"))
+        self.assertTrue(re.match(regex, "Hardware error occurred"))
+        self.assertTrue(re.match(regex, "Failed to initialize PJRT client"))
+        self.assertTrue(re.match(regex, "PjRtClient initialization failed"))
+        self.assertTrue(re.match(regex, "ICI link failure detected"))
+        self.assertTrue(
+            re.match(
+                regex,
+                "Check failed: vf_helper_->TearDownMesh() is OK "
+                "(INTERNAL: GRPC_ERROR error message: STOP_SESSION failed",
+            )
+        )
+        self.assertFalse(re.match(regex, "Collective operation timed out"))
+        self.assertFalse(re.match(regex, "ERROR: libtpu not found."))
+        self.assertFalse(
+            re.match(
+                regex,
+                "PermissionError: [Errno 13] Permission denied: '/dev/vfio/0'",
+            )
+        )
+        self.assertFalse(
+            re.match(
+                regex,
+                "ERROR:root:CHECKSUM MISMATCH within host 0: local diverging",
+            )
+        )
         self.assertFalse(re.match(regex, "TPU initialized successfully"))
 
     def test_comp_regex(self):
@@ -140,7 +155,7 @@ class TestTpuErrorDetector(unittest.TestCase):
         self.assertTrue(
             re.match(regex, "Mesh geometry does not match physical devices")
         )
-        self.assertTrue(
+        self.assertFalse(
             re.match(regex, "TypeError: unsupported operand type(s)")
         )
         self.assertFalse(re.match(regex, "Compilation succeeded in 1.2s"))
@@ -162,6 +177,22 @@ class TestTpuErrorDetector(unittest.TestCase):
             re.match(regex, "libtpu version: N/A (incompatible environment)")
         )
         self.assertTrue(re.match(regex, "tpu-info: No such file or directory"))
+        self.assertTrue(re.match(regex, "ERROR: libtpu not found."))
+        self.assertTrue(
+            re.match(
+                regex,
+                "PermissionError: [Errno 13] Permission denied: '/dev/vfio/0'",
+            )
+        )
+        self.assertTrue(
+            re.match(
+                regex,
+                "PermissionError: [Errno 13] Permission denied: '/dev/accel0'",
+            )
+        )
+        self.assertTrue(
+            re.match(regex, "TypeError: unsupported operand type(s)")
+        )
         self.assertFalse(re.match(regex, "libtpu version: 0.0.24"))
 
     def test_bench_fail_regex(self):
@@ -180,6 +211,50 @@ class TestTpuErrorDetector(unittest.TestCase):
             re.match(regex, "Benchmark func failed: ResourceExhaustedError")
         )
         self.assertFalse(re.match(regex, "Success [1/1] gemm. Metrics: {}"))
+
+    def test_every_stress_script_logs_sdc_in_the_spelling_detected(self):
+        tests_dir = os.path.join(
+            os.path.dirname(os.path.dirname(self.modifier_path)),
+            os.pardir,
+            os.pardir,
+            "tests",
+        )
+        for test in ("hbm", "compute", "network"):
+            script = os.path.join(
+                tests_dir, f"tpu-{test}-stress", f"tpu_{test}_stress.py"
+            )
+            with self.subTest(script=script):
+                error_texts = _logged_error_texts(script)
+                self.assertTrue(
+                    any(re.match(self.sdc_regex, text) for text in error_texts),
+                    error_texts,
+                )
+
+
+def _logged_error_texts(script_path):
+    with open(script_path) as f:
+        tree = ast.parse(f.read())
+    texts = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "error"
+            and node.args
+        ):
+            message = node.args[0]
+            parts = (
+                message.values
+                if isinstance(message, ast.JoinedStr)
+                else [message]
+            )
+            texts.append(
+                "".join(
+                    p.value if isinstance(p, ast.Constant) else "x"
+                    for p in parts
+                )
+            )
+    return texts
 
 
 if __name__ == "__main__":

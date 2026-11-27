@@ -1315,6 +1315,254 @@ class TestBOHGenerator(unittest.TestCase):
                     ],
                 )
 
+    def _per_node_plugin(self, mock_get_plugin):
+        plugin = mock_get_plugin.return_value
+        plugin.get_required_contexts.side_effect = lambda x: x
+        plugin.get_fom_aliases.return_value = {}
+        plugin.get_relative_fom_keys.return_value = []
+        plugin.creates_per_node_results.return_value = True
+        plugin.extract_test_info.return_value = ("exp", "check", "")
+        plugin.parse_context_metadata.side_effect = lambda c: {"context": c}
+        del plugin.post_process_test_result
+
+    @mock.patch("chs.core.plugin_manager.PluginManager.get_plugin")
+    @mock.patch("chs.boh_generator.ChsAppData")
+    def test_generate_time_exceeded_keeps_nodes_without_verdict_incomplete(
+        self, mock_app_data_cls, mock_get_plugin
+    ):
+        self._per_node_plugin(mock_get_plugin)
+        thresh_file = os.path.join(self.test_dir.name, "thresh.yaml")
+        with open(thresh_file, "w") as f:
+            json.dump(
+                {
+                    "default": {
+                        "exp": {
+                            "type": "min",
+                            "thresholds": {"bw": 50, "lat": 1},
+                        }
+                    }
+                },
+                f,
+            )
+        self._write_json(
+            {
+                "experiments": [
+                    {
+                        "experiment_name": "exp",
+                        "RAMBLE_RAW_VARIABLES": {
+                            "nodes": ["passed", "slow", "partial", "dead"]
+                        },
+                        "CONTEXTS": [
+                            {
+                                "name": "passed",
+                                "foms": [
+                                    {"name": "bw", "value": 100},
+                                    {"name": "lat", "value": 5},
+                                ],
+                            },
+                            {
+                                "name": "slow",
+                                "foms": [
+                                    {"name": "bw", "value": 10},
+                                    {"name": "lat", "value": 5},
+                                ],
+                            },
+                            {
+                                "name": "partial",
+                                "foms": [{"name": "bw", "value": 100}],
+                            },
+                            {
+                                "name": "dead",
+                                "foms": [
+                                    {
+                                        "name": "Host Memory Error Detected",
+                                        "value": "Killed",
+                                    }
+                                ],
+                            },
+                        ],
+                    }
+                ]
+            }
+        )
+        mock_app_data_cls.return_value.get_run.return_value = {
+            "job_entries": {
+                "job1": {"experiment_dir": "/path/to/exp", "status": "TIMEOUT"}
+            }
+        }
+
+        report = BOHGenerator(
+            self.test_json_path, thresholds_path=thresh_file
+        ).generate()
+
+        self.assertEqual(
+            {
+                r.target_resources[0].node_name: r.result_status
+                for r in report.test_results
+            },
+            {
+                "passed": pb.RESULT_STATUS_SUCCESS,
+                "slow": pb.RESULT_STATUS_FAILED,
+                "partial": pb.RESULT_STATUS_TIMEOUT,
+                "dead": pb.RESULT_STATUS_TIMEOUT,
+            },
+        )
+
+    @mock.patch("chs.core.plugin_manager.PluginManager.get_plugin")
+    @mock.patch("chs.boh_generator.ChsAppData")
+    def test_generate_time_exceeded_keeps_early_stop_node_timeout(
+        self, mock_app_data_cls, mock_get_plugin
+    ):
+        self._per_node_plugin(mock_get_plugin)
+        thresh_file = os.path.join(self.test_dir.name, "cond_thresh.yaml")
+        with open(thresh_file, "w") as f:
+            json.dump(
+                {
+                    "default": {
+                        "exp": {
+                            "type": "min",
+                            "thresholds": {
+                                "bw": [
+                                    {
+                                        "value": 3200,
+                                        "conditions": {"elements": 2147483648},
+                                    }
+                                ]
+                            },
+                        }
+                    }
+                },
+                f,
+            )
+        self._write_json(
+            {
+                "experiments": [
+                    {
+                        "experiment_name": "exp",
+                        "RAMBLE_RAW_VARIABLES": {
+                            "nodes": ["passed", "slow", "early_stop"]
+                        },
+                        "CONTEXTS": [
+                            {
+                                "name": "passed,2147483648,bf16",
+                                "foms": [{"name": "bw", "value": 3300}],
+                            },
+                            {
+                                "name": "slow,2147483648,bf16",
+                                "foms": [{"name": "bw", "value": 1000}],
+                            },
+                            {
+                                "name": "early_stop,1048576,bf16",
+                                "foms": [{"name": "bw", "value": 3300}],
+                            },
+                        ],
+                    }
+                ]
+            }
+        )
+        mock_app_data_cls.return_value.get_run.return_value = {
+            "job_entries": {
+                "job1": {"experiment_dir": "/path/to/exp", "status": "TIMEOUT"}
+            }
+        }
+
+        report = BOHGenerator(
+            self.test_json_path, thresholds_path=thresh_file
+        ).generate()
+
+        self.assertEqual(
+            {
+                r.target_resources[0].node_name: r.result_status
+                for r in report.test_results
+            },
+            {
+                "passed": pb.RESULT_STATUS_SUCCESS,
+                "slow": pb.RESULT_STATUS_FAILED,
+                "early_stop": pb.RESULT_STATUS_TIMEOUT,
+            },
+        )
+
+    @mock.patch("chs.core.plugin_manager.PluginManager.get_plugin")
+    @mock.patch("chs.boh_generator.ChsAppData")
+    def test_generate_routes_each_pod_error_to_its_own_node(
+        self, mock_app_data_cls, mock_get_plugin
+    ):
+        from chs.core import report_data
+        from chs.core.plugin_manager import PluginManager
+
+        self._per_node_plugin(mock_get_plugin)
+        mock_app_data_cls.return_value.get_run.return_value = {}
+        sdc = {
+            "name": "TPU SDC Error Detected",
+            "value": "NODE:n2 EVENT:STRESS_FAIL. SDC (Bit flips) Detected",
+            "origin": "tpu-error-detector",
+        }
+        crash = {
+            "name": "System Error Detected",
+            "value": "core dumped",
+            "origin": "generic-error-detector",
+        }
+        unknown_oom = {
+            "name": "TPU OOM Error Detected",
+            "value": "ResourceExhaustedError",
+            "origin": "tpu-error-detector",
+        }
+        self._write_json(
+            {
+                "experiments": [
+                    {
+                        "experiment_name": "exp",
+                        "RAMBLE_RAW_VARIABLES": {"nodes": ["n1", "n2", "n3"]},
+                        "CONTEXTS": [
+                            {"name": "null", "foms": [crash]},
+                            {"name": "unknown", "foms": [unknown_oom]},
+                            {"name": "n2", "foms": [sdc]},
+                        ],
+                    }
+                ]
+            }
+        )
+
+        report = BOHGenerator(
+            self.test_json_path, skip_validation=True
+        ).generate()
+
+        self.assertEqual(
+            {
+                r.target_resources[0].node_name: sorted(
+                    m.key for m in r.metrics
+                )
+                for r in report.test_results
+            },
+            {
+                "n1": [crash["name"], unknown_oom["name"]],
+                "n2": [crash["name"], unknown_oom["name"], sdc["name"]],
+                "n3": [crash["name"], unknown_oom["name"]],
+            },
+        )
+        # Origin is preserved, and broadcast event copies are stamped
+        # attributed=False so unattributed errors do not degrade every host.
+        for r in report.test_results:
+            for m in r.metrics:
+                self.assertTrue(
+                    m.metadata.fields["origin"].string_value.endswith(
+                        "-error-detector"
+                    )
+                )
+                if m.key == sdc["name"]:
+                    self.assertNotIn("attributed", m.metadata.fields)
+                else:
+                    self.assertFalse(m.metadata.fields["attributed"].bool_value)
+
+        statuses = {
+            h.node: h.status.value
+            for h in report_data.node_health(report, PluginManager(), {})
+        }
+        self.assertEqual(
+            statuses,
+            {"n1": "INCOMPLETE", "n2": "DEGRADED", "n3": "INCOMPLETE"},
+        )
+
     def test_parse_tier_results_from_boh_with_time_exceeded_nodes(self):
         """Test a test with any timed-out node is never HEALTHY for tiering."""
         from chs.tier_manager import TestStatus

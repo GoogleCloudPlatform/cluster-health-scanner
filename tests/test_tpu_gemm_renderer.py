@@ -82,6 +82,31 @@ class TestTpuGemmRenderer(unittest.TestCase):
         self.assertIn("0.05", output)
         self.assertIn("8.79e+12", output)
 
+    def test_get_detail_data_ignores_error_events_with_node_context(self):
+        renderer = TpuGemmRenderer()
+        res = pb.TestResult(
+            test_name="tpu-gemm",
+            test_level="check",
+            result_status=pb.RESULT_STATUS_SUCCESS,
+        )
+        res.target_resources.add(node_name="gke-tpu-0")
+
+        m = res.metrics.add(key="Throughput")
+        m.value.number_value = 1050.0
+        m.metadata.fields["node"].string_value = "gke-tpu-0"
+        m.metadata.fields["sweep_param"].string_value = "16384,bf16"
+        m.metadata.fields["context"].string_value = "gke-tpu-0,16384,bf16"
+
+        err = res.metrics.add(key="TPU OOM Error Detected")
+        err.value.string_value = "ResourceExhaustedError"
+        err.metadata.fields["context"].string_value = "gke-tpu-0"
+
+        detail = renderer.get_detail_data([res])
+        self.assertIsNotNone(detail)
+        self.assertEqual(len(detail.tables[0].rows), 1)
+        self.assertEqual(detail.tables[0].rows[0]["sweep_param"], "16384,bf16")
+        self.assertEqual(detail.tables[0].rows[0]["nodes"], "gke-tpu-0")
+
 
 if __name__ == "__main__":
     unittest.main()

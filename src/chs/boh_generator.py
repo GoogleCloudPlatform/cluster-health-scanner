@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import chs.core.plugin_manager
+from chs.core.utils.rendering import is_event_metric
 from typing import Any
 import uuid
 import yaml
@@ -37,6 +38,13 @@ logger = logging.getLogger(__name__)
 
 _NODE_NAME_RE = re.compile(r"[a-zA-Z0-9_-]+")
 _DOTTED_NODE_NAME_RE = re.compile(r"[a-zA-Z0-9_.-]+")
+
+
+def _has_verdict(result: pb.TestResult) -> bool:
+    return result.result_status == pb.RESULT_STATUS_SUCCESS or any(
+        m.validation_criteria.result_status == pb.RESULT_STATUS_FAILED
+        for m in result.metrics
+    )
 
 
 def _dot_segment_spans(token: str) -> set[str]:
@@ -186,6 +194,9 @@ class BOHGenerator:
             metric = pb.Metric(key=key)
             if unit:
                 metric.unit = unit
+            origin = fom.get("origin")
+            if origin:
+                metric.metadata.fields["origin"].string_value = str(origin)
 
             if isinstance(raw_val, bool):
                 metric.value.bool_value = raw_val
@@ -276,7 +287,12 @@ class BOHGenerator:
                 if "context" in fields
                 else ""
             )
-            if not ctx or ctx == "null":
+            if not ctx or ctx in ("null", "unknown"):
+                if is_event_metric(metric) and len(target_names) > 1:
+                    broadcast = pb.Metric()
+                    broadcast.CopyFrom(metric)
+                    broadcast.metadata.fields["attributed"].bool_value = False
+                    metric = broadcast
                 for bucket in metrics_by_node.values():
                     bucket.append(metric)
                 continue
@@ -756,6 +772,7 @@ class BOHGenerator:
 
                 node_reported_metrics = per_node_results and any(
                     m.metadata.fields["context"].string_value
+                    and not is_event_metric(m)
                     for m in result.metrics
                 )
                 if not self.skip_validation and (
@@ -764,10 +781,12 @@ class BOHGenerator:
                     self._evaluate_thresholds(
                         machine_type, result, exp | ramble_vars
                     )
-                elif incomplete and reason_code:
-                    result.metadata.fields[
-                        "reason_code"
-                    ].string_value = reason_code
+                if incomplete and not _has_verdict(result):
+                    result.result_status = test_result.result_status
+                    if reason_code:
+                        result.metadata.fields[
+                            "reason_code"
+                        ].string_value = reason_code
                 self.report.test_results.append(result)
 
         return self.report
@@ -808,11 +827,7 @@ def parse_tier_results_from_boh(
                     tier_results[test] = TestStatus.HEALTHY
 
         for m in result.metrics:
-            if (
-                m.key.endswith("Error Detected")
-                or m.key.endswith("Failure Detected")
-                or "Warning" in m.key
-            ):
+            if is_event_metric(m):
                 has_hard_failure = True
 
     return tier_results, has_hard_failure

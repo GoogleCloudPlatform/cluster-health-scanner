@@ -14,6 +14,7 @@
 
 """HTML Bill of Health Report Generator for Cluster Health Scanner (CHS)."""
 
+from collections import defaultdict
 import json
 import os
 from typing import Any
@@ -138,6 +139,17 @@ class HtmlReportGenerator:
             boh.chs_version or run_info.get("chs_version") or get_version()
         )
         tier1_to_tier2_tests = report_data.load_tiering()
+        node_health_list = report_data.node_health(
+            boh, plugin_manager, tier1_to_tier2_tests
+        )
+        suite_tests: dict[
+            tuple[str, str], list[tuple[str, report_data.NodeTest]]
+        ] = defaultdict(list)
+        for health in node_health_list:
+            for t in health.tests:
+                suite_tests[(t.canonical_name, t.result.test_level)].append(
+                    (health.node, t)
+                )
 
         executed_tests = {tr.test_name.lower() for tr in boh.test_results}
 
@@ -148,6 +160,49 @@ class HtmlReportGenerator:
             long_description = test_long_descriptions.get(ts.canonical_name, "")
             evaluated_nodes = ts.met_threshold + ts.unmet_threshold
             badge_tooltip = None
+            entries = suite_tests.get(
+                (ts.canonical_name or "", ts.test_level), []
+            )
+            if ts.entity_noun in ("pairs", "domains"):
+                unmet_res_ids = {
+                    id(t.result)
+                    for _, t in entries
+                    if any(
+                        m.HasField("validation_criteria")
+                        and m.validation_criteria.result_status
+                        == pb.RESULT_STATUS_FAILED
+                        for m in t.result.metrics
+                    )
+                }
+                error_results = {
+                    id(t.result): t.result
+                    for _, t in entries
+                    if t.degraded_by_error
+                }
+                error_degraded_count = len(error_results)
+                error_only_degraded = sum(
+                    1 for rid in error_results if rid not in unmet_res_ids
+                )
+                error_overrode_met = sum(
+                    1
+                    for res in error_results.values()
+                    if res.result_status == pb.RESULT_STATUS_SUCCESS
+                )
+            else:
+                unmet_nodes = _extract_nodes(ts.unmet_threshold_resources)
+                error_nodes = {
+                    node for node, t in entries if t.degraded_by_error
+                }
+                error_degraded_count = len(error_nodes)
+                error_only_degraded = len(error_nodes - unmet_nodes)
+                error_overrode_met = len(
+                    {
+                        node
+                        for node, t in entries
+                        if t.degraded_by_error
+                        and t.result.result_status == pb.RESULT_STATUS_SUCCESS
+                    }
+                )
             if ts.explicit_skip_validation:
                 ratio_str = "Validation skipped"
                 status_badge = "SKIPPED"
@@ -158,21 +213,25 @@ class HtmlReportGenerator:
                     f"{executed_count} / {ts.denominator} {ts.entity_noun}"
                     " executed (No thresholds set)"
                 )
-                if ts.failed_to_execute > 0:
+                if error_degraded_count > 0:
+                    status_badge = f"{error_degraded_count} DEGRADED"
+                    badge_style = "badge-degraded"
+                elif ts.failed_to_execute > 0:
                     status_badge = f"{ts.failed_to_execute} FAILED TO EXECUTE"
                     badge_style = "badge-failed"
                 else:
                     status_badge = "EXECUTED"
                     badge_style = "badge-info"
             else:
+                effective_met = max(0, ts.met_threshold - error_overrode_met)
                 if evaluated_nodes == ts.denominator:
                     ratio_str = (
-                        f"{ts.met_threshold} / {ts.denominator}"
+                        f"{effective_met} / {ts.denominator}"
                         f" {ts.entity_noun} met threshold"
                     )
                 elif evaluated_nodes > 0:
                     ratio_str = (
-                        f"{ts.met_threshold} / {evaluated_nodes} evaluated"
+                        f"{effective_met} / {evaluated_nodes} evaluated"
                         f" {ts.entity_noun} met threshold ({ts.denominator}"
                         " total)"
                     )
@@ -183,10 +242,14 @@ class HtmlReportGenerator:
                     )
 
                 badge_tooltip = None
+                total_degraded = ts.unmet_threshold + error_only_degraded
 
-                if ts.unmet_threshold > 0:
-                    canonical_lower = ts.canonical_name.lower()
-                    if canonical_lower in tier1_to_tier2_tests:
+                if total_degraded > 0:
+                    canonical_lower = (ts.canonical_name or "").lower()
+                    if (
+                        canonical_lower in tier1_to_tier2_tests
+                        and error_degraded_count == 0
+                    ):
                         tier2_list = tier1_to_tier2_tests[canonical_lower]
                         tier2_names = " or ".join(tier2_list)
                         status_badge = (
@@ -207,7 +270,7 @@ class HtmlReportGenerator:
                                 "for more details"
                             )
                     else:
-                        status_badge = f"{ts.unmet_threshold} DEGRADED"
+                        status_badge = f"{total_degraded} DEGRADED"
                     badge_style = "badge-degraded"
                 elif ts.timeout_count > 0:
                     status_badge = f"{ts.timeout_count} TIMEOUT"
@@ -264,9 +327,7 @@ class HtmlReportGenerator:
                     for t in health.tests
                 ],
             }
-            for health in report_data.node_health(
-                boh, plugin_manager, tier1_to_tier2_tests
-            )
+            for health in node_health_list
         ]
 
         healthy_count = sum(

@@ -2533,7 +2533,7 @@ class KubernetesScheduler(BaseScheduler):
                 len(pods),
                 [pod["metadata"]["name"] for pod in pods],
             )
-            if len(pods) == 1:
+            if len(pods) == 1 and not is_tpu:
                 self._fetch_pod_log(pods[0], log_path)
                 logger.debug("Logs saved to %s", log_path)
                 return
@@ -2557,7 +2557,9 @@ class KubernetesScheduler(BaseScheduler):
                 wait(futures)
                 raise
             with open(log_path, "wb") as log_file:
-                for temp_path in temp_paths:
+                for pod, temp_path in zip(pods, temp_paths):
+                    node = pod.get("spec", {}).get("nodeName") or "unknown"
+                    log_file.write(f"\nCHS_POD_NODE:{node}\n".encode())
                     with open(temp_path, "rb") as temp_file:
                         shutil.copyfileobj(temp_file, log_file)
             logger.debug("Logs saved to %s", log_path)

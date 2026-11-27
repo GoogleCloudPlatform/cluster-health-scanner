@@ -22,7 +22,7 @@ from chs.protos import bill_of_health_pb2 as pb
 from chs.core.default_plugin.renderer import DefaultRenderer
 from chs.core.plugin_base import ColumnDef, TableDataModel, PluginDetailReport
 from chs.tests.tpu_gemm.extractor import TpuGemmExtractor
-from chs.core.utils.rendering import format_val
+from chs.core.utils.rendering import format_val, is_event_metric
 
 
 @dataclass
@@ -69,6 +69,8 @@ class TpuGemmRenderer(DefaultRenderer):
             test_level = res.test_level if res.test_level else "check"
 
             for m in res.metrics:
+                if is_event_metric(m):
+                    continue
                 node = (
                     m.metadata.fields["node"].string_value
                     if "node" in m.metadata.fields

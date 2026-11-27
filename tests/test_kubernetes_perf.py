@@ -94,6 +94,10 @@ def _pod(name, namespace=CHS_NAMESPACE):
     }
 
 
+def _joined_pod_logs(*logs, node="unknown"):
+    return b"".join(f"\nCHS_POD_NODE:{node}\n".encode() + log for log in logs)
+
+
 def _node(name, labels=None, annotations=None, provider_id=None):
     """Returns a minimal Kubernetes Node object."""
     node = {
@@ -208,7 +212,9 @@ class TestFetchJobLogConcurrency(_KubernetesTestBase):
             "chs-tpu-test", head_pod_only=False
         )
         self.assertEqual(finish_order, pods[::-1])
-        self.assertEqual(self._read_log(), b"".join(logs[p] for p in pods))
+        self.assertEqual(
+            self._read_log(), _joined_pod_logs(*(logs[p] for p in pods))
+        )
         calls = self.mock_stream.call_args_list
         self.assertEqual(
             sorted(call.kwargs["pod"]["metadata"]["name"] for call in calls),
@@ -242,7 +248,9 @@ class TestFetchJobLogConcurrency(_KubernetesTestBase):
         self.mock_stream.side_effect = fake_stream
         self._fetch(pods)
 
-        self.assertEqual(self._read_log(), b"pod-0pod-2")
+        self.assertEqual(
+            self._read_log(), _joined_pod_logs(b"pod-0", b"", b"pod-2", b"")
+        )
         self.mock_logger.error.assert_called_once()
         self.assertIs(self.mock_logger.error.call_args.args[-1], pod_1_error)
         self.assertEqual(self._temp_files(), [])
@@ -307,6 +315,53 @@ class TestFetchJobLogConcurrency(_KubernetesTestBase):
         self.assertEqual(call.kwargs["out"].name, self.log_path)
         self.assertEqual(self._read_log(), b"head log\n")
         self.assertEqual(os.listdir(self.tmp_dir), ["job.log"])
+
+    def test_tpu_pod_logs_start_with_their_node(self):
+        for nodes in (["gke-tpu-a.b-1"], ["gke-tpu-a.b-1", "gke-tpu-a.b-2"]):
+            with self.subTest(nodes=nodes):
+                pods = []
+                for i, node in enumerate(nodes):
+                    pod = _pod(f"pod-{i}")
+                    pod["spec"]["nodeName"] = node
+                    pods.append(pod)
+                self.mock_stream.side_effect = lambda pod, out: out.write(
+                    b"log\n"
+                )
+                scheduler = KubernetesScheduler()
+                with mock.patch.object(
+                    scheduler, "_get_pods", return_value=pods
+                ):
+                    scheduler.fetch_job_log("chs-tpu-test", self.log_path)
+
+                self.assertEqual(
+                    self._read_log(),
+                    b"".join(
+                        _joined_pod_logs(b"log\n", node=node) for node in nodes
+                    ),
+                )
+
+    def test_tpu_unscheduled_pod_uses_unknown_sentinel(self):
+        scheduled = _pod("pod-0")
+        scheduled["spec"]["nodeName"] = "gke-tpu-a.b-1"
+        empty_node = _pod("pod-1")
+        empty_node["spec"]["nodeName"] = ""
+        missing_node = _pod("pod-2")
+        self.mock_stream.side_effect = lambda pod, out: out.write(
+            f"{pod['metadata']['name']}\n".encode()
+        )
+        scheduler = KubernetesScheduler()
+        with mock.patch.object(
+            scheduler,
+            "_get_pods",
+            return_value=[scheduled, empty_node, missing_node],
+        ):
+            scheduler.fetch_job_log("chs-tpu-test", self.log_path)
+
+        self.assertEqual(
+            self._read_log(),
+            _joined_pod_logs(b"pod-0\n", node="gke-tpu-a.b-1")
+            + _joined_pod_logs(b"pod-1\n", b"pod-2\n", node="unknown"),
+        )
 
     def test_get_log_fetch_executor_returns_shared_instance(self):
         """_get_log_fetch_executor returns one shared pool across calls."""
@@ -377,7 +432,8 @@ class TestFetchJobLogConcurrency(_KubernetesTestBase):
         for job_id, pods in jobs.items():
             with open(os.path.join(self.tmp_dir, f"{job_id}.log"), "rb") as f:
                 self.assertEqual(
-                    f.read(), b"".join(pod.encode() + b"\n" for pod in pods)
+                    f.read(),
+                    _joined_pod_logs(*(pod.encode() + b"\n" for pod in pods)),
                 )
         self.assertEqual(self._temp_files(), [])
 
@@ -426,7 +482,8 @@ class TestFetchJobLogConcurrency(_KubernetesTestBase):
 
         self.assertEqual(self.mock_stream.call_count, len(pods))
         self.assertEqual(
-            self._read_log(), b"".join(pod.encode() + b"\n" for pod in pods[1:])
+            self._read_log(),
+            _joined_pod_logs(b"", *(pod.encode() + b"\n" for pod in pods[1:])),
         )
         self.mock_logger.error.assert_called_once()
         self.assertIs(self.mock_logger.error.call_args.args[-1], pod_0_error)
@@ -489,7 +546,10 @@ class TestFetchJobLogConcurrency(_KubernetesTestBase):
             self.mock_stream.side_effect = fake_multi_stream
             self._fetch(["pod-0", "pod-1", "pod-2"], job_id="chs-tpu-timeout")
 
-            self.assertEqual(self._read_log(), b"pod-0\npod-2\n")
+            self.assertEqual(
+                self._read_log(),
+                _joined_pod_logs(b"pod-0\n", b"", b"pod-2\n"),
+            )
             self.mock_logger.error.assert_called_once()
             self.assertIn(
                 "chs-tpu-timeout", self.mock_logger.error.call_args.args

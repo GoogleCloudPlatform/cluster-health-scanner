@@ -23,12 +23,16 @@ from collections.abc import Iterable, Sequence
 import dataclasses
 import enum
 import functools
+import importlib.resources
 import logging
 import math
 from typing import Any
 
+import yaml
+
 from chs.boh_generator import NodeContextMatcher
 from chs.core.plugin_manager import PluginManager
+from chs.core.utils.rendering import is_event_metric
 from chs.protos import bill_of_health_pb2 as pb
 from chs.testkit.thresholds import build_thresholds
 from chs.utils.config import load_yaml_config
@@ -44,6 +48,7 @@ class TestOutcome(enum.Enum):
     MET = "MET THRESHOLD"
     NO_THRESHOLD = "EXECUTED (No thresholds set)"
     UNMET = "DID NOT MEET THRESHOLD"
+    ERROR = "ERROR DETECTED"
     TIMEOUT = "TIMEOUT"
     DEADLINE = "DEADLINE"
     CANCELLED = "CANCELLED"
@@ -63,6 +68,28 @@ _EXECUTION_ERRORS = {
     pb.RESULT_STATUS_DEADLINE: TestOutcome.DEADLINE,
     pb.RESULT_STATUS_CANCELLED: TestOutcome.CANCELLED,
 }
+_NO_METRIC = {TestOutcome.FAILED_TO_EXECUTE, TestOutcome.MISSING_METRICS}
+_UNATTRIBUTED_CONTEXTS = frozenset({"", "null", "unknown"})
+
+
+@functools.lru_cache(maxsize=1)
+def _degradation_foms() -> tuple[frozenset[str], frozenset[str]]:
+    """Loads (degrading, always_degrading) FOM allowlists from detector YAML."""
+    degrading: set[str] = set()
+    always_degrading: set[str] = set()
+    modifiers_dir = importlib.resources.files("chs").joinpath(
+        "repos", "modifiers"
+    )
+    for entry in modifiers_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        cfg_file = entry.joinpath("degradation.yaml")
+        if not cfg_file.is_file():
+            continue
+        data = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
+        degrading.update(data.get("degrading") or ())
+        always_degrading.update(data.get("always_degrading") or ())
+    return frozenset(degrading), frozenset(always_degrading)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -74,6 +101,7 @@ class NodeTest:
     display_name: str
     outcome: TestOutcome
     status_detail: str = ""
+    degraded_by_error: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -82,16 +110,6 @@ class NodeHealth:
     status: NodeStatus
     has_threshold_breach: bool
     tests: list[NodeTest]
-
-
-def is_event_metric(metric: pb.Metric) -> bool:
-    """Error-detector metrics report events, never measurements."""
-    key = metric.key
-    return (
-        key.endswith("Error Detected")
-        or key.endswith("Failure Detected")
-        or "Warning" in key
-    )
 
 
 def load_tiering() -> dict[str, list[str]]:
@@ -130,6 +148,8 @@ class _NodeTestEntry:
     has_unmet_metric: bool
     has_val_criteria: bool
     has_metrics: bool
+    has_error_event: bool
+    has_always_degrading_error: bool
 
 
 def _summarize_metrics(
@@ -152,6 +172,57 @@ def _summarize_metrics(
     return has_unmet_metric, has_val_criteria, has_metrics
 
 
+def _metric_context(metric: pb.Metric) -> str:
+    ctx = metric.metadata.fields.get("context")
+    return ctx.string_value.strip() if ctx and ctx.string_value else ""
+
+
+def metric_target_nodes(
+    metric: pb.Metric,
+    target_nodes: Sequence[str],
+    matcher: NodeContextMatcher | None,
+) -> list[str]:
+    """Returns the target nodes that a metric's context applies to.
+
+    When multiple target nodes share a TestResult:
+    - Unattributed contexts (empty, ``"null"``, ``"unknown"``) broadcast to
+      all ``target_nodes``.
+    - Named contexts return only the matching ``target_nodes`` (empty if no
+      target matches, consistent with ``_split_test_result_per_node``).
+    """
+    if not matcher:
+        return list(target_nodes)
+    ctx_str = _metric_context(metric)
+    if ctx_str in _UNATTRIBUTED_CONTEXTS:
+        return list(target_nodes)
+    matched = set(matcher.match(ctx_str))
+    return [n for n in target_nodes if n in matched]
+
+
+def _attributed_error_nodes(
+    metric: pb.Metric,
+    target_nodes: Sequence[str],
+    matcher: NodeContextMatcher | None,
+) -> list[str]:
+    """Returns target nodes to which an error event is explicitly attributed.
+
+    Unlike ``metric_target_nodes`` (which broadcasts unattributed errors for
+    reporting), unattributed multi-node errors and broadcast copies from
+    per-node splitting return ``[]`` so healthy peers are not falsely marked
+    DEGRADED.
+    """
+    attributed = metric.metadata.fields.get("attributed")
+    if (
+        attributed is not None
+        and attributed.HasField("bool_value")
+        and not attributed.bool_value
+    ):
+        return []
+    if matcher and _metric_context(metric) in _UNATTRIBUTED_CONTEXTS:
+        return []
+    return metric_target_nodes(metric, target_nodes, matcher)
+
+
 def node_health(
     boh: pb.BillOfHealth | Sequence[pb.TestResult],
     plugin_manager: PluginManager,
@@ -163,6 +234,7 @@ def node_health(
     when a tier-2 test for each of them passed on it.
     """
     results = boh.test_results if isinstance(boh, pb.BillOfHealth) else boh
+    degrading_foms, always_degrading_foms = _degradation_foms()
     resolved_name_cache: dict[str, str] = {}
     plugin_cache: dict[str, Any] = {}
     by_node: dict[str, list[_NodeTestEntry]] = defaultdict(list)
@@ -187,10 +259,12 @@ def node_health(
             plugin and hasattr(plugin, "_filter_validation_results")
         )
 
+        target_nodes_list = sorted(target_nodes)
         eval_tr = tr
         if has_custom_filter:
-            sorted_nodes = sorted(target_nodes)
-            filtered = plugin._filter_validation_results([tr], sorted_nodes)
+            filtered = plugin._filter_validation_results(
+                [tr], target_nodes_list
+            )
             if filtered:
                 eval_tr = filtered[0]
 
@@ -199,29 +273,55 @@ def node_health(
             if tr.test_level
             else canonical_name
         )
+        degrading_errors = [
+            m
+            for m in tr.metrics
+            if is_event_metric(m) and m.key in degrading_foms
+        ]
+        always_degrading_errors = [
+            m
+            for m in tr.metrics
+            if is_event_metric(m) and m.key in always_degrading_foms
+        ]
+        matcher = (
+            NodeContextMatcher(target_nodes) if len(target_nodes) > 1 else None
+        )
+        error_nodes: set[str] = set()
+        for m in degrading_errors:
+            error_nodes.update(
+                _attributed_error_nodes(m, target_nodes_list, matcher)
+            )
+        always_error_nodes: set[str] = set()
+        for m in always_degrading_errors:
+            always_error_nodes.update(
+                _attributed_error_nodes(m, target_nodes_list, matcher)
+            )
 
         if has_custom_filter or len(target_nodes) == 1:
             has_unmet, has_val, has_m = _summarize_metrics(eval_tr.metrics)
-            entry = _NodeTestEntry(
-                canonical_name=canonical_name,
-                display_name=display_name,
-                result=tr,
-                eval_tr=eval_tr,
-                has_unmet_metric=has_unmet,
-                has_val_criteria=has_val,
-                has_metrics=has_m,
-            )
             for node_name in target_nodes:
-                by_node[node_name].append(entry)
+                by_node[node_name].append(
+                    _NodeTestEntry(
+                        canonical_name=canonical_name,
+                        display_name=display_name,
+                        result=tr,
+                        eval_tr=eval_tr,
+                        has_unmet_metric=has_unmet,
+                        has_val_criteria=has_val,
+                        has_metrics=has_m,
+                        has_error_event=(node_name in error_nodes),
+                        has_always_degrading_error=(
+                            node_name in always_error_nodes
+                        ),
+                    )
+                )
         else:
-            matcher = NodeContextMatcher(target_nodes)
             per_node_metrics: dict[str, list[pb.Metric]] = {
                 n: [] for n in target_nodes
             }
             shared_metrics: list[pb.Metric] = []
             for m in eval_tr.metrics:
-                ctx = m.metadata.fields.get("context")
-                ctx_str = ctx.string_value if ctx and ctx.string_value else ""
+                ctx_str = _metric_context(m)
                 if ctx_str:
                     matched_nodes = matcher.match(ctx_str)
                     if matched_nodes:
@@ -246,6 +346,10 @@ def node_health(
                         has_unmet_metric=(shared_unmet or n_unmet),
                         has_val_criteria=(shared_val or n_val),
                         has_metrics=(shared_has_m or n_has_m),
+                        has_error_event=(node_name in error_nodes),
+                        has_always_degrading_error=(
+                            node_name in always_error_nodes
+                        ),
                     )
                 )
 
@@ -262,18 +366,22 @@ def _judge_node(
     tests = []
     failed_tests = set()
     passed_tests = set()
+    errored_tests = set()
     for entry in entries:
         canonical_name = entry.canonical_name
         eval_tr = entry.eval_tr
         if entry.has_unmet_metric:
             failed_tests.add(canonical_name.lower())
         outcome = _outcome(eval_tr, entry)
+        degraded_by_error = entry.has_always_degrading_error or (
+            entry.has_error_event and outcome in _NO_METRIC
+        )
+        if degraded_by_error:
+            errored_tests.add(canonical_name.lower())
         if outcome == TestOutcome.MET:
             passed_tests.add(canonical_name.lower())
         status_detail = (
-            incomplete_label(eval_tr)
-            if eval_tr.result_status == pb.RESULT_STATUS_DEADLINE
-            else ""
+            incomplete_label(eval_tr) if outcome == TestOutcome.DEADLINE else ""
         )
         tests.append(
             NodeTest(
@@ -282,6 +390,7 @@ def _judge_node(
                 entry.display_name,
                 outcome,
                 status_detail,
+                degraded_by_error=degraded_by_error,
             )
         )
 
@@ -290,24 +399,33 @@ def _judge_node(
         for tier1, tier2_tests in tiering.items()
         if any(t in passed_tests for t in tier2_tests)
     }
-    has_breach = bool(failed_tests) and not failed_tests <= cleared_tier1
+    has_threshold_breach = bool(failed_tests) and not (
+        failed_tests <= cleared_tier1
+    )
+    is_degraded = bool(errored_tests) or has_threshold_breach
     incomplete = any(
         t.outcome
         not in (TestOutcome.MET, TestOutcome.NO_THRESHOLD, TestOutcome.UNMET)
         for t in tests
     )
-    if has_breach and failed_tests <= set(tiering):
+    if (
+        has_threshold_breach
+        and not errored_tests
+        and failed_tests <= set(tiering)
+    ):
         status = NodeStatus.POTENTIALLY_DEGRADED
-    elif has_breach:
+    elif is_degraded:
         status = NodeStatus.DEGRADED
     elif incomplete:
         status = NodeStatus.INCOMPLETE
     else:
         status = NodeStatus.HEALTHY
-    return NodeHealth(node, status, has_breach, tests)
+    return NodeHealth(node, status, has_threshold_breach, tests)
 
 
 def _outcome(judged: pb.TestResult, entry: _NodeTestEntry) -> TestOutcome:
+    if entry.has_always_degrading_error:
+        return TestOutcome.ERROR
     if judged.result_status in _EXECUTION_ERRORS:
         return _EXECUTION_ERRORS[judged.result_status]
     if entry.has_unmet_metric:

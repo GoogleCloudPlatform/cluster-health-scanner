@@ -19,6 +19,19 @@ from chs.protos import bill_of_health_pb2 as pb
 from rich.markup import escape
 
 
+def is_event_metric(metric: pb.Metric) -> bool:
+    """Error-detector metrics report events, never measurements."""
+    origin = metric.metadata.fields.get("origin")
+    if origin and origin.string_value:
+        return origin.string_value.endswith("-error-detector")
+    key = metric.key
+    return (
+        key.endswith("Error Detected")
+        or key.endswith("Failure Detected")
+        or "Warning" in key
+    )
+
+
 def extract_node_names(
     target_resources: Iterable[pb.TargetResource],
 ) -> list[str]:

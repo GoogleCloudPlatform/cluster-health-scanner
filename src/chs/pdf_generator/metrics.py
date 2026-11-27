@@ -82,10 +82,18 @@ def _fmt(value) -> str:
     return f"{value:.2f}"
 
 
-def _worst(rows: list[ValidationRowData], label: str) -> model.Point:
+def _worst(
+    rows: list[ValidationRowData],
+    label: str,
+    *,
+    force_degraded: bool = False,
+) -> model.Point:
     row = min(rows, key=lambda r: r.value)
     return model.Point(
-        label, row.value, _fmt(row.value), row.status == "NOT MET"
+        label,
+        row.value,
+        _fmt(row.value),
+        row.status == "NOT MET" or force_degraded,
     )
 
 
@@ -301,12 +309,13 @@ class Metrics:
             named = len(self._metric_columns(key)) > 1
         charted = [r for r in rows if _spec(r)]
         others = [r for r in rows if not _spec(r)]
+        is_error = test.outcome == _Outcome.ERROR
         points = [
             model.Point(
                 label,
                 r.value,
                 wrap(f"{r.metric} {_fmt(r.value)}" if named else _fmt(r.value)),
-                r.status == "NOT MET",
+                r.status == "NOT MET" or is_error,
             )
             for r in charted
         ]
@@ -323,12 +332,16 @@ class Metrics:
                         model.Point(label, None, wrap(_other_failure(r)), True)
                     )
             else:
-                degraded = (
+                degraded = is_error or (
                     bool(failed_others)
                     if others
                     else test.outcome == _Outcome.UNMET
                 )
-                status = DEGRADED if degraded else HEALTHY
+                status = (
+                    _Outcome.ERROR.value
+                    if is_error
+                    else (DEGRADED if degraded else HEALTHY)
+                )
                 value = others[0].value if len(others) == 1 else None
                 if _is_number(value):
                     points.append(
@@ -411,10 +424,20 @@ class Metrics:
             if allowed_targets is not None
             else self._rows[key].items()
         )
+        error_targets = {
+            frozenset(hosts_of(t.result))
+            for n in nodes
+            for t in self.node_tests(n, result_ids)
+            if test_key(t) == key and t.outcome == _Outcome.ERROR
+        }
         for targets, rows in candidates:
             rows = [r for r in rows if _spec(r) == spec]
             if rows and targets <= label_set:
-                bars[targets] = _worst(rows, labels.entity(key, targets))
+                bars[targets] = _worst(
+                    rows,
+                    labels.entity(key, targets),
+                    force_degraded=(targets in error_targets),
+                )
         if key not in self._multi_host:
             for node in nodes:
                 bars.setdefault(
@@ -428,7 +451,12 @@ class Metrics:
         ]
         bad = [o for o in outcomes if o not in HEALTHY_OUTCOMES]
         if bad:
-            return model.Point(label, None, REASONS.get(bad[0], DEGRADED), True)
+            reason = (
+                bad[0].value
+                if bad[0] == _Outcome.ERROR
+                else REASONS.get(bad[0], DEGRADED)
+            )
+            return model.Point(label, None, reason, True)
         return model.Point(
             label, None, HEALTHY if outcomes else INCOMPLETE, False
         )

@@ -27,12 +27,19 @@ class GenericErrorDetector(BasicModifier):
     mode("standard", description="Standard error detection mode")
     default_mode("standard")
 
+    figure_of_merit_context(
+        "pod_node",
+        regex=r".*CHS_POD_NODE:(?P<pod_node>[\w.-]+).*",
+        output_format="{pod_node}",
+    )
+
     figure_of_merit(
         "CUDA Error Detected",
         fom_regex=r"(?i)(?P<cuda_error>.*(cudaError|CUDA error|Cuda failure).*)",
         group_name="cuda_error",
         units="",
         fom_type=FomType.INFO,
+        contexts=["pod_node"],
     )
 
     figure_of_merit(
@@ -41,6 +48,7 @@ class GenericErrorDetector(BasicModifier):
         group_name="hardware_error",
         units="",
         fom_type=FomType.INFO,
+        contexts=["pod_node"],
     )
 
     figure_of_merit(
@@ -49,6 +57,7 @@ class GenericErrorDetector(BasicModifier):
         group_name="system_error",
         units="",
         fom_type=FomType.INFO,
+        contexts=["pod_node"],
     )
 
     figure_of_merit(
@@ -57,6 +66,7 @@ class GenericErrorDetector(BasicModifier):
         group_name="host_oom",
         units="",
         fom_type=FomType.INFO,
+        contexts=["pod_node"],
     )
 
     figure_of_merit(
@@ -65,6 +75,7 @@ class GenericErrorDetector(BasicModifier):
         group_name="mpi_error",
         units="",
         fom_type=FomType.INFO,
+        contexts=["pod_node"],
     )
 
     figure_of_merit(
@@ -73,4 +84,5 @@ class GenericErrorDetector(BasicModifier):
         group_name="timeout",
         units="",
         fom_type=FomType.INFO,
+        contexts=["pod_node"],
     )
