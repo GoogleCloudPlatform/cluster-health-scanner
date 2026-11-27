@@ -48,7 +48,7 @@ from chs.schedulers.kubernetes import (
 )
 from chs.schedulers.slurm import SlurmScheduler
 from chs.schedulers import kubernetes
-from chs.schedulers import _get_kubectl_context, detect_scheduler
+from chs.schedulers import _get_kube_context, detect_scheduler
 from chs.testkit.context import TPU_INVENTORY_KEYS, load_inventory
 from chs.tpu_runtime_versions import TpuRuntimeVersions
 from google.auth.exceptions import GoogleAuthError
@@ -8014,19 +8014,14 @@ class TestSchedulerDetection(unittest.TestCase):
     @mock.patch.object(
         k8s_client, "current_context", return_value="test-context"
     )
-    @mock.patch("shutil.which")
+    @mock.patch("shutil.which", return_value=None)
     @mock.patch("os.path.exists")
     @mock.patch.dict("os.environ", {}, clear=True)
     def test_detect_kubernetes_out_of_cluster(
         self, mock_exists, mock_which, mock_current_context
     ):
         """Test K8s detected out-of-cluster if kubeconfig exists."""
-        # k8s_client.current_context() (formerly `kubectl config
-        # current-context`) is mocked to return a context.
-        # Slurm not found, kubectl found
-        mock_which.side_effect = lambda cmd: cmd == "kubectl"
-
-        # kubeconfig exists
+        # kubeconfig exists; kubectl binary is not required in PATH.
         mock_exists.side_effect = lambda p: p == os.path.expanduser(
             "~/.kube/config"
         )
@@ -8035,28 +8030,8 @@ class TestSchedulerDetection(unittest.TestCase):
         self.assertEqual(scheduler, "kubernetes")
         mock_current_context.assert_called_once_with()
 
-    @mock.patch.object(k8s_client, "current_context")
-    @mock.patch("shutil.which")
-    @mock.patch("os.path.exists")
-    @mock.patch.dict("os.environ", {}, clear=True)
-    def test_detect_kubernetes_missing_kubectl(
-        self, mock_exists, mock_which, mock_current_context
-    ):
-        """Test K8s detection fails fast if kubectl is missing."""
-        mock_exists.side_effect = lambda p: p == os.path.expanduser(
-            "~/.kube/config"
-        )
-        mock_which.return_value = False
-
-        with self.assertRaisesRegex(
-            ChsSchedulerException, "Missing required executable: kubectl"
-        ):
-            detect_scheduler()
-        # kubectl is checked before the kubeconfig is read.
-        mock_current_context.assert_not_called()
-
     @mock.patch.object(k8s_client, "current_context", return_value=None)
-    @mock.patch("shutil.which")
+    @mock.patch("shutil.which", return_value=None)
     @mock.patch("os.path.exists")
     @mock.patch.dict("os.environ", {}, clear=True)
     def test_detect_kubernetes_missing_context(
@@ -8066,10 +8041,9 @@ class TestSchedulerDetection(unittest.TestCase):
         mock_exists.side_effect = lambda p: p == os.path.expanduser(
             "~/.kube/config"
         )
-        mock_which.side_effect = lambda cmd: cmd == "kubectl"
 
         with self.assertRaisesRegex(
-            ChsSchedulerException, "no active kubectl context is set"
+            ChsSchedulerException, "no active kubeconfig context is set"
         ):
             detect_scheduler()
         mock_current_context.assert_called_once_with()
@@ -8077,7 +8051,7 @@ class TestSchedulerDetection(unittest.TestCase):
     @mock.patch.object(
         k8s_client, "current_context", return_value="test-context"
     )
-    @mock.patch("shutil.which")
+    @mock.patch("shutil.which", return_value=None)
     @mock.patch("os.path.exists")
     @mock.patch.dict("os.environ", {"KUBECONFIG": "/some/path"})
     def test_detect_kubernetes_out_of_cluster_env(
@@ -8086,8 +8060,6 @@ class TestSchedulerDetection(unittest.TestCase):
         """Test K8s detected out-of-cluster if KUBECONFIG env is set and
         file exists.
         """
-        # Slurm not found, kubectl found
-        mock_which.side_effect = lambda cmd: cmd == "kubectl"
         mock_exists.side_effect = lambda p: p == "/some/path"
 
         scheduler = detect_scheduler()
@@ -8097,15 +8069,13 @@ class TestSchedulerDetection(unittest.TestCase):
     @mock.patch.object(
         k8s_client, "current_context", return_value="test-context"
     )
-    @mock.patch("shutil.which")
+    @mock.patch("shutil.which", return_value=None)
     @mock.patch("os.path.exists")
     @mock.patch.dict("os.environ", {"KUBECONFIG": "/path1:/path2"})
     def test_detect_kubernetes_out_of_cluster_env_multi(
         self, mock_exists, mock_which, mock_current_context
     ):
         """Test K8s detected if KUBECONFIG has multiple paths and one exists."""
-        # Slurm not found, kubectl found
-        mock_which.side_effect = lambda cmd: cmd == "kubectl"
         # /path2 exists, /path1 does not
         mock_exists.side_effect = lambda p: p == "/path2"
 
@@ -8117,28 +8087,27 @@ class TestSchedulerDetection(unittest.TestCase):
         k8s_client, "current_context", return_value="test-context"
     )
     @mock.patch("shutil.which", return_value=None)
-    def test_get_kubectl_context_requires_kubectl(
+    def test_get_kube_context_without_kubectl_binary(
         self, mock_which, mock_current_context
     ):
-        """Test no context is reported if kubectl, which Ramble runs, is
-        missing."""
-        self.assertIsNone(_get_kubectl_context())
-        mock_which.assert_called_once_with("kubectl")
-        mock_current_context.assert_not_called()
+        """Test context is returned even when kubectl is not installed."""
+        self.assertEqual(_get_kube_context(), "test-context")
+        mock_which.assert_not_called()
+        mock_current_context.assert_called_once_with()
 
     @mock.patch("subprocess.run")
-    @mock.patch("shutil.which", return_value="/usr/bin/kubectl")
-    def test_get_kubectl_context_reads_kubeconfig(self, mock_which, mock_run):
+    @mock.patch("shutil.which", return_value=None)
+    def test_get_kube_context_reads_kubeconfig(self, mock_which, mock_run):
         """Test the context is read via k8s_client without kubectl."""
         kube = install_fake_client(self)
         kube.context = "gke_proj_zone_cluster"
-        self.assertEqual(_get_kubectl_context(), "gke_proj_zone_cluster")
+        self.assertEqual(_get_kube_context(), "gke_proj_zone_cluster")
 
         kube.context = None
-        self.assertIsNone(_get_kubectl_context())
+        self.assertIsNone(_get_kube_context())
         mock_run.assert_not_called()
 
-    @mock.patch("shutil.which")
+    @mock.patch("shutil.which", return_value=None)
     @mock.patch("os.path.exists")
     @mock.patch.dict("os.environ", {}, clear=True)
     def test_detect_kubernetes_current_context_kube_error(
@@ -8149,7 +8118,6 @@ class TestSchedulerDetection(unittest.TestCase):
         mock_exists.side_effect = lambda p: p == os.path.expanduser(
             "~/.kube/config"
         )
-        mock_which.side_effect = lambda cmd: cmd == "kubectl"
         kube = install_fake_client(self)
         kube.fail_always(
             "current_context",
@@ -8159,9 +8127,9 @@ class TestSchedulerDetection(unittest.TestCase):
             ),
         )
 
-        self.assertIsNone(_get_kubectl_context())
+        self.assertIsNone(_get_kube_context())
         with self.assertRaisesRegex(
-            ChsSchedulerException, "no active kubectl context is set"
+            ChsSchedulerException, "no active kubeconfig context is set"
         ):
             detect_scheduler()
 

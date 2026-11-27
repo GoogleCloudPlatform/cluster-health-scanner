@@ -60,11 +60,8 @@ def get_scheduler(scheduler: str, **kwargs) -> BaseScheduler:
     )
 
 
-def _get_kubectl_context() -> str | None:
-    """Gets the current kubectl context."""
-    if not shutil.which("kubectl"):
-        return None
-
+def _get_kube_context() -> str | None:
+    """Gets the current kubeconfig context."""
     try:
         return k8s_client.current_context()
     except k8s_client.KubeError:
@@ -83,16 +80,11 @@ def detect_scheduler() -> str:
         return "kubernetes"
 
     if k8s_client.has_kubeconfig():
-        if not shutil.which("kubectl"):
+        if not _get_kube_context():
             raise ex.ChsSchedulerException(
-                "Missing required executable: kubectl. "
-                "Please install kubectl and ensure it is in your PATH."
-            )
-        if not _get_kubectl_context():
-            raise ex.ChsSchedulerException(
-                "Kubernetes configuration found, but no active kubectl "
-                "context is set. Please set a context using "
-                "'kubectl config use-context <context-name>'."
+                "Kubernetes configuration found, but no active kubeconfig "
+                "context is set. Set current-context in your kubeconfig "
+                "or run 'gcloud container clusters get-credentials'."
             )
         return "kubernetes"
 

@@ -10,7 +10,7 @@ To use your own Application Default Credentials instead of the default service a
 gcloud auth application-default login
 ```
 
-To authenticate `gcloud` and `kubectl` with your user identity:
+To authenticate `gcloud` (and GKE cluster access) with your user identity:
 
 ```bash
 gcloud auth login --no-browser

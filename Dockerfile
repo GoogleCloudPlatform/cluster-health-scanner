@@ -6,7 +6,7 @@ ARG TARGETARCH
 ENV CLOUDSDK_PYTHON=/usr/local/bin/python3
 ENV PATH="/google-cloud-sdk/bin:$PATH"
 
-# Install system dependencies, latest security patches, gcloud with the GKE auth plugin, and standalone kubectl
+# Install system dependencies, latest security patches, and gcloud with the GKE auth plugin
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -18,9 +18,8 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
     && curl -fsSL "https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-linux-${gcloud_arch}.tar.gz" | tar -xz -C / \
     && rm -rf /google-cloud-sdk/platform/bundledpythonunix /google-cloud-sdk/.install/bundled-python* \
     && gcloud components install gke-gcloud-auth-plugin --quiet \
-    && rm -rf /google-cloud-sdk/.install/.backup \
-    && curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/${arch}/kubectl" \
-    && chmod +x /usr/local/bin/kubectl
+    && gcloud components remove gcloud-crc32c bq gsutil --quiet \
+    && rm -rf /google-cloud-sdk/.install/.backup
 
 COPY requirements-system.txt /tmp/requirements-system.txt
 RUN python3 -m pip install --no-cache-dir --require-hashes -r /tmp/requirements-system.txt \
