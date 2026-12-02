@@ -42,6 +42,23 @@ _BETA_INSTANCE_TYPE = "beta.kubernetes.io/instance-type"
 _INSTANCE_ID = "container.googleapis.com/instance_id"
 _CLUSTER_NAME = "container.googleapis.com/cluster_name"
 _NODEPOOL = "cloud.google.com/gke-nodepool"
+_LIST_ALL_NODES = Call("list_nodes", {"resource_version": "0"})
+_LIST_CHS_JOBS = Call("list_jobs", {"namespace": CHS_NAMESPACE})
+
+
+def _list_pool_nodes(*pools):
+    """Returns the node LIST call that selects the nodes of the pools."""
+    return Call(
+        "list_nodes",
+        {
+            "label_selector": (
+                f"cloud.google.com/gke-nodepool in ({','.join(pools)})"
+            ),
+            "resource_version": "0",
+        },
+    )
+
+
 _SLICE_GROUP = "accelerator.gke.io"
 _SLICE_VERSION = "v1beta1"
 _CHS_SELECTOR = "app.kubernetes.io/managed-by=chs"
@@ -57,11 +74,28 @@ _SLICE_LIST = Call(
 
 
 def _pod(name, namespace=CHS_NAMESPACE):
-    """Returns a minimal Kubernetes Pod object."""
+    """Returns a minimal Kubernetes Pod object whose container has run."""
     return {
         "metadata": {"name": name, "namespace": namespace},
         "spec": {"containers": [{"name": "test"}]},
+        "status": {
+            "containerStatuses": [
+                {
+                    "name": "test",
+                    "state": {
+                        "terminated": {
+                            "exitCode": 0,
+                            "startedAt": "2026-01-01T00:00:00Z",
+                        }
+                    },
+                }
+            ]
+        },
     }
+
+
+def _joined_pod_logs(*logs, node="unknown"):
+    return b"".join(f"\nCHS_POD_NODE:{node}\n".encode() + log for log in logs)
 
 
 def _node(name, labels=None, annotations=None, provider_id=None):
@@ -78,11 +112,6 @@ def _node(name, labels=None, annotations=None, provider_id=None):
     if provider_id is not None:
         node["spec"] = {"providerID": provider_id}
     return node
-
-
-def _node_pools_selector(*pools):
-    """Returns the node label selector of `--nodepools`."""
-    return f"{_NODEPOOL} in ({','.join(pools)})"
 
 
 class _KubernetesTestBase(unittest.TestCase):
@@ -183,7 +212,9 @@ class TestFetchJobLogConcurrency(_KubernetesTestBase):
             "chs-tpu-test", head_pod_only=False
         )
         self.assertEqual(finish_order, pods[::-1])
-        self.assertEqual(self._read_log(), b"".join(logs[p] for p in pods))
+        self.assertEqual(
+            self._read_log(), _joined_pod_logs(*(logs[p] for p in pods))
+        )
         calls = self.mock_stream.call_args_list
         self.assertEqual(
             sorted(call.kwargs["pod"]["metadata"]["name"] for call in calls),
@@ -217,7 +248,9 @@ class TestFetchJobLogConcurrency(_KubernetesTestBase):
         self.mock_stream.side_effect = fake_stream
         self._fetch(pods)
 
-        self.assertEqual(self._read_log(), b"pod-0pod-2")
+        self.assertEqual(
+            self._read_log(), _joined_pod_logs(b"pod-0", b"", b"pod-2", b"")
+        )
         self.mock_logger.error.assert_called_once()
         self.assertIs(self.mock_logger.error.call_args.args[-1], pod_1_error)
         self.assertEqual(self._temp_files(), [])
@@ -282,6 +315,53 @@ class TestFetchJobLogConcurrency(_KubernetesTestBase):
         self.assertEqual(call.kwargs["out"].name, self.log_path)
         self.assertEqual(self._read_log(), b"head log\n")
         self.assertEqual(os.listdir(self.tmp_dir), ["job.log"])
+
+    def test_tpu_pod_logs_start_with_their_node(self):
+        for nodes in (["gke-tpu-a.b-1"], ["gke-tpu-a.b-1", "gke-tpu-a.b-2"]):
+            with self.subTest(nodes=nodes):
+                pods = []
+                for i, node in enumerate(nodes):
+                    pod = _pod(f"pod-{i}")
+                    pod["spec"]["nodeName"] = node
+                    pods.append(pod)
+                self.mock_stream.side_effect = lambda pod, out: out.write(
+                    b"log\n"
+                )
+                scheduler = KubernetesScheduler()
+                with mock.patch.object(
+                    scheduler, "_get_pods", return_value=pods
+                ):
+                    scheduler.fetch_job_log("chs-tpu-test", self.log_path)
+
+                self.assertEqual(
+                    self._read_log(),
+                    b"".join(
+                        _joined_pod_logs(b"log\n", node=node) for node in nodes
+                    ),
+                )
+
+    def test_tpu_unscheduled_pod_uses_unknown_sentinel(self):
+        scheduled = _pod("pod-0")
+        scheduled["spec"]["nodeName"] = "gke-tpu-a.b-1"
+        empty_node = _pod("pod-1")
+        empty_node["spec"]["nodeName"] = ""
+        missing_node = _pod("pod-2")
+        self.mock_stream.side_effect = lambda pod, out: out.write(
+            f"{pod['metadata']['name']}\n".encode()
+        )
+        scheduler = KubernetesScheduler()
+        with mock.patch.object(
+            scheduler,
+            "_get_pods",
+            return_value=[scheduled, empty_node, missing_node],
+        ):
+            scheduler.fetch_job_log("chs-tpu-test", self.log_path)
+
+        self.assertEqual(
+            self._read_log(),
+            _joined_pod_logs(b"pod-0\n", node="gke-tpu-a.b-1")
+            + _joined_pod_logs(b"pod-1\n", b"pod-2\n", node="unknown"),
+        )
 
     def test_get_log_fetch_executor_returns_shared_instance(self):
         """_get_log_fetch_executor returns one shared pool across calls."""
@@ -352,7 +432,8 @@ class TestFetchJobLogConcurrency(_KubernetesTestBase):
         for job_id, pods in jobs.items():
             with open(os.path.join(self.tmp_dir, f"{job_id}.log"), "rb") as f:
                 self.assertEqual(
-                    f.read(), b"".join(pod.encode() + b"\n" for pod in pods)
+                    f.read(),
+                    _joined_pod_logs(*(pod.encode() + b"\n" for pod in pods)),
                 )
         self.assertEqual(self._temp_files(), [])
 
@@ -401,7 +482,8 @@ class TestFetchJobLogConcurrency(_KubernetesTestBase):
 
         self.assertEqual(self.mock_stream.call_count, len(pods))
         self.assertEqual(
-            self._read_log(), b"".join(pod.encode() + b"\n" for pod in pods[1:])
+            self._read_log(),
+            _joined_pod_logs(b"", *(pod.encode() + b"\n" for pod in pods[1:])),
         )
         self.mock_logger.error.assert_called_once()
         self.assertIs(self.mock_logger.error.call_args.args[-1], pod_0_error)
@@ -464,7 +546,10 @@ class TestFetchJobLogConcurrency(_KubernetesTestBase):
             self.mock_stream.side_effect = fake_multi_stream
             self._fetch(["pod-0", "pod-1", "pod-2"], job_id="chs-tpu-timeout")
 
-            self.assertEqual(self._read_log(), b"pod-0\npod-2\n")
+            self.assertEqual(
+                self._read_log(),
+                _joined_pod_logs(b"pod-0\n", b"", b"pod-2\n"),
+            )
             self.mock_logger.error.assert_called_once()
             self.assertIn(
                 "chs-tpu-timeout", self.mock_logger.error.call_args.args
@@ -538,7 +623,7 @@ class TestNodeObjectCache(_KubernetesTestBase):
         self.assertEqual(self.kube.calls, [])
 
     def test_cold_cache_lists_nodes_once(self):
-        """Without a cached list, the label-selected list is fetched once."""
+        """Without a cached list, nodes are listed once and filtered."""
         node_1 = self.kube.add_object("", "nodes", _node("node1"))
         node_2 = self.kube.add_object("", "nodes", _node("node2"))
         self.kube.add_object(
@@ -549,10 +634,7 @@ class TestNodeObjectCache(_KubernetesTestBase):
             self.scheduler._get_node_objects(["node1", "node2"]),
             [node_1, node_2],
         )
-        self.assertEqual(
-            self.kube.calls,
-            [Call("list_nodes", {"label_selector": f"{_NODEPOOL}!=system"})],
-        )
+        self.assertEqual(self.kube.calls, [_LIST_ALL_NODES])
         self.assertEqual(
             self.scheduler._resolved_node_resources, [node_1, node_2]
         )
@@ -642,17 +724,7 @@ class TestNodeObjectCache(_KubernetesTestBase):
         with self.assertRaisesRegex(ChsValidationError, "missing-pool"):
             scheduler._get_node_objects(["node1"])
         self.assertEqual(
-            self.kube.calls,
-            [
-                Call(
-                    "list_nodes",
-                    {
-                        "label_selector": _node_pools_selector(
-                            "pool-a", "missing-pool"
-                        )
-                    },
-                )
-            ],
+            self.kube.calls, [_list_pool_nodes("pool-a", "missing-pool")]
         )
         self.assertIsNone(scheduler._resolved_node_resources)
 
@@ -910,17 +982,7 @@ class TestDetectNodesHardwareFromNodeObjects(_KubernetesTestBase):
         with self.assertRaisesRegex(ChsValidationError, "missing-pool"):
             scheduler.detect_nodes_hardware(["node1"])
         self.assertEqual(
-            self.kube.calls,
-            [
-                Call(
-                    "list_nodes",
-                    {
-                        "label_selector": _node_pools_selector(
-                            "pool-a", "missing-pool"
-                        )
-                    },
-                )
-            ],
+            self.kube.calls, [_list_pool_nodes("pool-a", "missing-pool")]
         )
         self.mock_query_gce.assert_not_called()
         self.assertIsNone(scheduler._resolved_node_resources)
@@ -1027,7 +1089,7 @@ class TestDynamicSliceCleanupDedup(_KubernetesTestBase):
         )
         self.assertEqual(
             self.kube.calls,
-            [Call("list_jobs", {"namespace": CHS_NAMESPACE})],
+            [_LIST_CHS_JOBS],
         )
         self.assertNotIn("unrelated-job", statuses)
         self.assertEqual(
@@ -1042,7 +1104,7 @@ class TestDynamicSliceCleanupDedup(_KubernetesTestBase):
         self.scheduler.get_job_statuses(["chs-run-job1"])
         self.assertEqual(
             self.kube.calls,
-            [Call("list_jobs", {"namespace": CHS_NAMESPACE})],
+            [_LIST_CHS_JOBS],
         )
 
     def test_apply_never_deletes_existing_slices(self):

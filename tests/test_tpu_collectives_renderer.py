@@ -150,6 +150,42 @@ class TestTpuCollectivesRenderer(unittest.TestCase):
             pb.RESULT_STATUS_SUCCESS,
         )
 
+    def test_get_detail_data_ignores_error_events_with_node_context(self):
+        renderer = TpuCollectivesRenderer()
+        res = pb.TestResult(
+            test_name="tpu-collectives",
+            test_level="all_gather",
+            result_status=pb.RESULT_STATUS_SUCCESS,
+        )
+        res.target_resources.add(node_name="gke-tpu-0")
+        res.target_resources.add(node_name="gke-tpu-1")
+
+        bw = res.metrics.add(key="Bandwidth (median)")
+        bw.value.number_value = 300.0
+        bw.metadata.fields["context"].string_value = "gke-tpu-0,16384,float32"
+
+        err = res.metrics.add(
+            key="TPU Hardware / Driver / Network Error Detected"
+        )
+        err.value.string_value = "TearDownMesh"
+        err.metadata.fields["context"].string_value = "gke-tpu-1"
+
+        detail = renderer.get_detail_data([res])
+        self.assertIsNotNone(detail)
+        self.assertEqual(len(detail.tables), 1)
+        self.assertEqual(
+            detail.tables[0].rows,
+            [
+                {
+                    "node": "gke-tpu-0, gke-tpu-1",
+                    "operation": "all_gather",
+                    "matrix_dim": "16384",
+                    "dtype": "float32",
+                    "bandwidth": "300.00",
+                }
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

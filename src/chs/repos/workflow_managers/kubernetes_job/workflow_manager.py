@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import os
 import re
 import subprocess
 
 import tempfile
 import textwrap
-import uuid
 
 import yaml
 
@@ -32,11 +32,14 @@ from chs.constants import (
     DRA_API_VERSION,
     GPU_CLAIM_NAME,
     GPU_CLAIM_TEMPLATE_SUFFIX,
+    GANG_SCHEDULING_TIMEOUT_SECONDS,
     INSTANCE_LABEL,
+    K8S_JOB_STARTUP_BUDGET_SEC,
     MANAGED_BY_CHS,
     MANAGED_BY_LABEL,
     NVIDIA_GPU_DEVICE_CLASS,
     NVIDIA_GPU_RESOURCE,
+    STOP_ON_POD_FAILURE_ANNOTATION,
     WORKER_COMPONENT,
 )
 
@@ -44,8 +47,20 @@ _POD_SPEC_INDENT = 6
 _CONTAINER_INDENT = 8
 _CONTAINER_FIELD_INDENT = 10
 _GPU_RESOURCE = NVIDIA_GPU_RESOURCE
+_JOB_DEADLINE_MARGIN_SEC = 60
+_MPI_JOB_TEMPLATE = "job_mpi.yaml.tpl"
 
-_DNS_WAIT_TIMEOUT_SECONDS = 300
+
+def _job_deadline(timeout: str) -> str:
+    """Returns timeout + scheduling + startup + margin; non-numbers as is."""
+    if not timeout.isdigit():
+        return timeout
+    return str(
+        int(timeout)
+        + GANG_SCHEDULING_TIMEOUT_SECONDS
+        + K8S_JOB_STARTUP_BUDGET_SEC
+        + _JOB_DEADLINE_MARGIN_SEC
+    )
 
 
 class KubernetesJob(WorkflowManagerBase):
@@ -218,6 +233,15 @@ class KubernetesJob(WorkflowManagerBase):
         name="pod_resource_claims_yaml",
         default="",
         description="Raw YAML for Pod spec.template.spec.resourceClaims",
+    )
+
+    workflow_manager_variable(
+        name="fail_job_on_pod_failure",
+        default="false",
+        description="Whether CHS stops the whole standard Job, after "
+        "fetching the logs of all its pods, once one pod fails. "
+        "'true' for tests whose pods work together (collectives); "
+        "'false' for tests whose pods are independent",
     )
 
     def __init__(self, file_path):
@@ -467,7 +491,10 @@ class KubernetesJob(WorkflowManagerBase):
         # K8S resource names can be max 63 chars and no `_` is supported
         sanitized_job_name = raw_job_name.replace("_", "-").lower()
 
-        u = uuid.uuid4().hex[:6]
+        # job_name is shared by the experiments of a test, e.g. one per node,
+        # so the suffix comes from the experiment's unique run directory.
+        experiment_run_dir = expander.expand_var_name("experiment_run_dir")
+        u = hashlib.sha256(experiment_run_dir.encode()).hexdigest()[:10]
         max_base_len = 40
 
         if len(sanitized_job_name) > max_base_len:
@@ -480,16 +507,12 @@ class KubernetesJob(WorkflowManagerBase):
         raw_cmd = expander.expand_var_name("command")
         raw_cmd = re.sub(r'>>\s*"[^"]+"\s*2>&1', "", raw_cmd)
 
-        experiment_run_dir = expander.expand_var_name("experiment_run_dir")
         app_workdir = expander.expand_var_name("app_workdir")
 
         container_image = expander.expand_var_name("container_image")
 
         workdir = app_workdir if app_workdir else experiment_run_dir
 
-        indented_mpi_command = raw_cmd.replace(
-            "\n", "\n" + (" " * (_CONTAINER_FIELD_INDENT + 2))
-        )
         indented_standard_command = raw_cmd.replace(
             "\n", "\n" + (" " * _CONTAINER_FIELD_INDENT)
         )
@@ -511,6 +534,9 @@ class KubernetesJob(WorkflowManagerBase):
         ja = self._yaml_block("job_annotations_yaml", "annotations", 2).replace(
             raw_job_name, sanitized_job_name
         )
+        if expander.expand_var_name("fail_job_on_pod_failure") == "true":
+            stop = f'    {STOP_ON_POD_FAILURE_ANNOTATION}: "true"'
+            ja = f"{ja or '  annotations:'}\n{stop}"
 
         # Pod Spec blocks
         pl = self._labels_section(
@@ -569,7 +595,10 @@ class KubernetesJob(WorkflowManagerBase):
             "extra_volume_mounts_yaml", _CONTAINER_INDENT
         )
 
-        priv_key, pub_key = self._generate_ssh_keys()
+        # Only the MPI template mounts the keys, as a per-Job Secret.
+        priv_key, pub_key = "", ""
+        if expander.expand_var_name("job_template") == _MPI_JOB_TEMPLATE:
+            priv_key, pub_key = self._generate_ssh_keys()
         suspend = expander.expand_var_name("suspend_job")
         suspend_section = "suspend: true" if suspend == "true" else ""
 
@@ -589,10 +618,9 @@ class KubernetesJob(WorkflowManagerBase):
             "init_containers_section": init_c,
             "mpi_volumes_append": mvol_add,
             "mpi_volume_mounts_append": mmnt_add,
-            "dns_wait_timeout": str(_DNS_WAIT_TIMEOUT_SECONDS),
+            "job_deadline": _job_deadline(expander.expand_var_name("timeout")),
             "sanitized_job_name": sanitized_job_name,
             "container_image": container_image,
-            "indented_mpi_command": indented_mpi_command,
             "indented_standard_command": indented_standard_command,
             "container_experiment_run_dir": experiment_run_dir,
             "workdir": workdir,

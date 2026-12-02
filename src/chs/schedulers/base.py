@@ -23,10 +23,14 @@ import logging
 from google.auth.exceptions import GoogleAuthError
 from chs.exceptions import ChsSchedulerException
 from chs.utils import gcp
+from chs.utils.lifecycle import JobState, ReasonCode
 
 logger = logging.getLogger(__name__)
 
 CHS_JOB_PREFIX = "chs-"
+HARDWARE_IDS_FILENAME = "hardware_ids.json"
+HOST_METADATA_FILENAME = "host_metadata.json"
+TPU_SLICES_FILENAME = "tpu_slices.json"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -217,6 +221,68 @@ class BaseScheduler(abc.ABC):
         with open(topo_path, "w") as f:
             json.dump(self.get_topology(), f)
 
+    def get_accelerator_ids(self, nodes: list[str]) -> dict[str, list[str]]:
+        """Returns the hardware identifiers of each node's accelerators.
+
+        Nodes whose identifiers are unknown are omitted.
+        """
+        return {}
+
+    def get_tpu_slices_tested(self, nodes: list[str]) -> list[dict]:
+        """Returns the whole multi-host TPU slices among the tested nodes.
+
+        Each slice is {"topology": "<AxBxC>", "nodes": [sorted node names]}.
+        """
+        return []
+
+    def get_host_metadata(self, nodes: list[str]) -> dict[str, dict[str, str]]:
+        """Returns scheduler and instance metadata keyed by host name.
+
+        Optional keys per host: 'nodepool', 'partition', 'instance_id', and
+        'tpu_topology' (the topology the host's TPU tests ran on).
+        """
+        return {}
+
+    def get_cluster_metadata(
+        self, nodes: list[str], machine_type: str
+    ) -> dict[str, str]:
+        """Returns software versions of the tested nodes for the Bill of Health.
+
+        Optional keys: 'gke_version', 'jax_version' and 'libtpu_version'.
+        Unknown values are left out.
+        """
+        return {}
+
+    def write_hardware_inventory(
+        self, workspace_dir: str, nodes: list[str] | None = None
+    ) -> None:
+        """Best-effort write of TPU chip IDs, host metadata, and TPU slices.
+
+        Files are written only when non-empty; a stale file cannot leak in
+        because every run has its own workspace directory. Never raises, so
+        a failed lookup cannot fail the run.
+        """
+        try:
+            target_nodes = (
+                self.get_nodes_under_test() if nodes is None else nodes
+            ) or []
+        except Exception as e:
+            logger.debug("Failed to resolve nodes for inventory: %s", e)
+            return
+        for filename, collect in (
+            (HARDWARE_IDS_FILENAME, self.get_accelerator_ids),
+            (HOST_METADATA_FILENAME, self.get_host_metadata),
+            (TPU_SLICES_FILENAME, self.get_tpu_slices_tested),
+        ):
+            try:
+                data = collect(target_nodes)
+                if not data:
+                    continue
+                with open(os.path.join(workspace_dir, filename), "w") as f:
+                    json.dump(data, f)
+            except Exception as e:
+                logger.debug("Failed to record %s: %s", filename, e)
+
     @abc.abstractmethod
     def resolve_raw_nodes(self) -> list[str]:
         """Resolves raw targeted nodes based on CLI arguments purely."""
@@ -243,6 +309,7 @@ class BaseScheduler(abc.ABC):
         deadline: int | None = None,
         run_id: str | None = None,
         images_dir: str | None = None,
+        experimental: bool = False,
     ) -> None:
         """Writes the Ramble configuration file for the workspace.
 
@@ -252,6 +319,8 @@ class BaseScheduler(abc.ABC):
           machine_type: The machine type of the cluster nodes.
           deadline: The deadline for the job in seconds.
           run_id: The user-facing run ID.
+          images_dir: Directory holding the container images.
+          experimental: Whether alpha and beta features are enabled.
         """
         pass
 
@@ -285,13 +354,16 @@ class BaseScheduler(abc.ABC):
         """
         pass
 
-    def poll_jobs(self, job_ids: list[str]) -> dict[str, str]:
-        """Starts waiting jobs that can run and returns job statuses."""
-        return self.get_job_statuses(job_ids)
+    def poll_jobs(self, job_ids: list[str]) -> dict[str, JobState]:
+        """Starts waiting jobs that can run and returns their states."""
+        return {
+            job_id: JobState(status)
+            for job_id, status in self.get_job_statuses(job_ids).items()
+        }
 
-    def get_unschedulable_jobs(self, job_ids: list[str]) -> list[str]:
-        """Returns active jobs whose pods have timed out waiting to schedule."""
-        return []
+    def get_start_failures(self, job_ids: list[str]) -> dict[str, ReasonCode]:
+        """Returns active jobs that cannot schedule or start, with causes."""
+        return {}
 
     def submit_experiments(self, experiment_dirs: list[str]) -> dict[str, str]:
         """Submits experiments without running the Ramble batch scripts."""

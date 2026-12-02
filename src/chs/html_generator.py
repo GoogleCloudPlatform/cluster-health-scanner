@@ -14,25 +14,38 @@
 
 """HTML Bill of Health Report Generator for Cluster Health Scanner (CHS)."""
 
+from collections import defaultdict
 import json
-import logging
 import os
 from typing import Any
 
 
+from chs.core import report_data
 from chs.core.plugin_manager import PluginManager
 from chs.core.summary_aggregator import aggregate_boh_summary
 from chs.core.utils.validation_analyzer import extract_validation_data
 from chs.protos import bill_of_health_pb2 as pb
-from chs.utils.config import load_yaml_config
-from chs.utils.tests import get_all_supported_tests_details
 from chs.version import get_version
 
 DEFAULT_TEMPLATE_PATH = os.path.join(
     os.path.dirname(__file__), "templates", "boh_template.html"
 )
 
-logger = logging.getLogger(__name__)
+
+_NODE_BADGE_STYLES = {
+    report_data.NodeStatus.HEALTHY: "badge-success",
+    report_data.NodeStatus.DEGRADED: "badge-degraded",
+    report_data.NodeStatus.POTENTIALLY_DEGRADED: "badge-degraded",
+    report_data.NodeStatus.INCOMPLETE: "badge-slate",
+}
+
+
+def _outcome_text(outcome: report_data.TestOutcome) -> str:
+    if outcome == report_data.TestOutcome.MET:
+        return f"✓ {outcome.value}"
+    if outcome == report_data.TestOutcome.NO_THRESHOLD:
+        return f"• {outcome.value}"
+    return f"✕ {outcome.value}"
 
 
 class HtmlReportGenerator:
@@ -45,21 +58,6 @@ class HtmlReportGenerator:
     ):
         self.template_path = template_path or DEFAULT_TEMPLATE_PATH
         self.topology = topology or {}
-
-    def _extract_tier2_mappings(self) -> dict[str, list[str]]:
-        """Extracts tier1-to-tier2 test mappings."""
-        try:
-            tiering_config = load_yaml_config("tiering.yaml")
-            raw_tiering = tiering_config.get("tiering", {})
-            return {
-                k.lower(): [v.lower() for v in vals]
-                for k, vals in raw_tiering.items()
-            }
-        except Exception as e:
-            logger.debug(
-                "Failed to safely extract tier2_mappings: %s", e, exc_info=True
-            )
-            return {}
 
     def generate_report_data(
         self,
@@ -140,25 +138,71 @@ class HtmlReportGenerator:
         chs_version = (
             boh.chs_version or run_info.get("chs_version") or get_version()
         )
-        tier1_to_tier2_tests = self._extract_tier2_mappings()
+        tier1_to_tier2_tests = report_data.load_tiering()
+        node_health_list = report_data.node_health(
+            boh, plugin_manager, tier1_to_tier2_tests
+        )
+        suite_tests: dict[
+            tuple[str, str], list[tuple[str, report_data.NodeTest]]
+        ] = defaultdict(list)
+        for health in node_health_list:
+            for t in health.tests:
+                suite_tests[(t.canonical_name, t.result.test_level)].append(
+                    (health.node, t)
+                )
 
         executed_tests = {tr.test_name.lower() for tr in boh.test_results}
 
-        test_long_descriptions = {}
-        for t in get_all_supported_tests_details():
-            long_desc = t.get("long_description", "") or t.get(
-                "description", ""
-            )
-            if t.get("name"):
-                test_long_descriptions[t["name"]] = long_desc
-            if t.get("plugin_name"):
-                test_long_descriptions[t["plugin_name"]] = long_desc
+        test_long_descriptions = report_data.test_descriptions()
 
         test_suite_breakdown = []
         for ts in summary.test_summaries:
             long_description = test_long_descriptions.get(ts.canonical_name, "")
             evaluated_nodes = ts.met_threshold + ts.unmet_threshold
             badge_tooltip = None
+            entries = suite_tests.get(
+                (ts.canonical_name or "", ts.test_level), []
+            )
+            if ts.entity_noun in ("pairs", "domains"):
+                unmet_res_ids = {
+                    id(t.result)
+                    for _, t in entries
+                    if any(
+                        m.HasField("validation_criteria")
+                        and m.validation_criteria.result_status
+                        == pb.RESULT_STATUS_FAILED
+                        for m in t.result.metrics
+                    )
+                }
+                error_results = {
+                    id(t.result): t.result
+                    for _, t in entries
+                    if t.degraded_by_error
+                }
+                error_degraded_count = len(error_results)
+                error_only_degraded = sum(
+                    1 for rid in error_results if rid not in unmet_res_ids
+                )
+                error_overrode_met = sum(
+                    1
+                    for res in error_results.values()
+                    if res.result_status == pb.RESULT_STATUS_SUCCESS
+                )
+            else:
+                unmet_nodes = _extract_nodes(ts.unmet_threshold_resources)
+                error_nodes = {
+                    node for node, t in entries if t.degraded_by_error
+                }
+                error_degraded_count = len(error_nodes)
+                error_only_degraded = len(error_nodes - unmet_nodes)
+                error_overrode_met = len(
+                    {
+                        node
+                        for node, t in entries
+                        if t.degraded_by_error
+                        and t.result.result_status == pb.RESULT_STATUS_SUCCESS
+                    }
+                )
             if ts.explicit_skip_validation:
                 ratio_str = "Validation skipped"
                 status_badge = "SKIPPED"
@@ -169,21 +213,25 @@ class HtmlReportGenerator:
                     f"{executed_count} / {ts.denominator} {ts.entity_noun}"
                     " executed (No thresholds set)"
                 )
-                if ts.failed_to_execute > 0:
+                if error_degraded_count > 0:
+                    status_badge = f"{error_degraded_count} DEGRADED"
+                    badge_style = "badge-degraded"
+                elif ts.failed_to_execute > 0:
                     status_badge = f"{ts.failed_to_execute} FAILED TO EXECUTE"
                     badge_style = "badge-failed"
                 else:
                     status_badge = "EXECUTED"
                     badge_style = "badge-info"
             else:
+                effective_met = max(0, ts.met_threshold - error_overrode_met)
                 if evaluated_nodes == ts.denominator:
                     ratio_str = (
-                        f"{ts.met_threshold} / {ts.denominator}"
+                        f"{effective_met} / {ts.denominator}"
                         f" {ts.entity_noun} met threshold"
                     )
                 elif evaluated_nodes > 0:
                     ratio_str = (
-                        f"{ts.met_threshold} / {evaluated_nodes} evaluated"
+                        f"{effective_met} / {evaluated_nodes} evaluated"
                         f" {ts.entity_noun} met threshold ({ts.denominator}"
                         " total)"
                     )
@@ -194,10 +242,14 @@ class HtmlReportGenerator:
                     )
 
                 badge_tooltip = None
+                total_degraded = ts.unmet_threshold + error_only_degraded
 
-                if ts.unmet_threshold > 0:
-                    canonical_lower = ts.canonical_name.lower()
-                    if canonical_lower in tier1_to_tier2_tests:
+                if total_degraded > 0:
+                    canonical_lower = (ts.canonical_name or "").lower()
+                    if (
+                        canonical_lower in tier1_to_tier2_tests
+                        and error_degraded_count == 0
+                    ):
                         tier2_list = tier1_to_tier2_tests[canonical_lower]
                         tier2_names = " or ".join(tier2_list)
                         status_badge = (
@@ -218,7 +270,7 @@ class HtmlReportGenerator:
                                 "for more details"
                             )
                     else:
-                        status_badge = f"{ts.unmet_threshold} DEGRADED"
+                        status_badge = f"{total_degraded} DEGRADED"
                     badge_style = "badge-degraded"
                 elif ts.timeout_count > 0:
                     status_badge = f"{ts.timeout_count} TIMEOUT"
@@ -257,163 +309,26 @@ class HtmlReportGenerator:
             e.node for e in summary.errors_and_warnings if e.node
         }
 
-        node_insights = []
-        for node in sorted(all_nodes):
-            node_tests = []
-            node_has_unmet_threshold = False
-            node_has_missing_metrics = False
-            node_has_exec_error = False
-            node_failed_tests = set()
-            node_passed_tests = set()
-
-            for tr in boh.test_results:
-                target_nodes = {t.node_name for t in tr.target_resources}
-                if node in target_nodes:
-                    canonical_name = plugin_manager.resolve_test_name(
-                        tr.test_name
-                    )
-                    plugin = plugin_manager.get_plugin(canonical_name)
-                    has_custom_filter = bool(
-                        plugin and hasattr(plugin, "_filter_validation_results")
-                    )
-
-                    eval_tr = tr
-                    if has_custom_filter:
-                        sorted_nodes = sorted(list(target_nodes))
-                        filtered_list = plugin._filter_validation_results(
-                            [tr], sorted_nodes
-                        )
-                        if filtered_list:
-                            eval_tr = filtered_list[0]
-
-                    display_name = (
-                        f"{canonical_name} ({tr.test_level})"
-                        if tr.test_level
-                        else canonical_name
-                    )
-
-                    if has_custom_filter:
-                        node_metrics = list(eval_tr.metrics)
-                    else:
-                        node_metrics = []
-                        for m in eval_tr.metrics:
-                            ctx = m.metadata.fields.get("context")
-                            if ctx and ctx.string_value:
-                                ctx_str = ctx.string_value
-                                if any(
-                                    t_node in ctx_str for t_node in target_nodes
-                                ):
-                                    if node not in ctx_str:
-                                        continue
-                            node_metrics.append(m)
-
-                    has_unmet_metric = any(
-                        m.HasField("validation_criteria")
-                        and m.validation_criteria.result_status
-                        == pb.RESULT_STATUS_FAILED
-                        for m in node_metrics
-                    )
-                    if has_unmet_metric:
-                        node_has_unmet_threshold = True
-                        node_failed_tests.add(canonical_name.lower())
-
-                    res_status = eval_tr.result_status
-
-                    if res_status == pb.RESULT_STATUS_TIMEOUT:
-                        status_str = "✕ TIMEOUT"
-                        is_met = False
-                        node_has_exec_error = True
-                    elif res_status == pb.RESULT_STATUS_DEADLINE:
-                        status_str = "✕ DEADLINE"
-                        is_met = False
-                        node_has_exec_error = True
-                    elif res_status == pb.RESULT_STATUS_CANCELLED:
-                        status_str = "✕ CANCELLED"
-                        is_met = False
-                        node_has_exec_error = True
-                    elif has_unmet_metric:
-                        status_str = "✕ DID NOT MEET THRESHOLD"
-                        is_met = False
-                    elif res_status == pb.RESULT_STATUS_FAILED:
-                        status_str = "✕ FAILED TO EXECUTE"
-                        is_met = False
-                        node_has_exec_error = True
-                    else:
-                        has_val_criteria = any(
-                            m.HasField("validation_criteria")
-                            and m.validation_criteria.name
-                            for m in node_metrics
-                        )
-                        has_metrics = any(
-                            not (
-                                m.key.endswith("Error Detected")
-                                or m.key.endswith("Failure Detected")
-                                or "Warning" in m.key
-                            )
-                            for m in node_metrics
-                        )
-                        if not has_val_criteria and has_metrics:
-                            status_str = "• EXECUTED (No thresholds set)"
-                            is_met = False
-                        elif has_metrics:
-                            status_str = "✓ MET THRESHOLD"
-                            is_met = True
-                            node_passed_tests.add(canonical_name.lower())
-                        else:
-                            status_str = "✕ MISSING METRICS"
-                            is_met = False
-                            node_has_missing_metrics = True
-
-                    node_tests.append(
-                        {
-                            "display_name": display_name,
-                            "status_str": status_str,
-                            "is_met": is_met,
-                        }
-                    )
-
-            validated_tier1_tests = set()
-            for (
-                tier1_test,
-                tier2_tests,
-            ) in tier1_to_tier2_tests.items():
-                if any(
-                    tier2_test in node_passed_tests
-                    for tier2_test in tier2_tests
-                ):
-                    validated_tier1_tests.add(tier1_test)
-
-            if node_has_unmet_threshold and node_failed_tests:
-                if node_failed_tests.issubset(validated_tier1_tests):
-                    node_has_unmet_threshold = False
-
-            if node_has_unmet_threshold:
-                tier1_tests = set(tier1_to_tier2_tests.keys())
-                if node_failed_tests and node_failed_tests.issubset(
-                    tier1_tests
-                ):
-                    node_status = "POTENTIALLY DEGRADED"
-                else:
-                    node_status = "DEGRADED"
-                node_badge_style = "badge-degraded"
-            elif node_has_exec_error or node_has_missing_metrics:
-                node_status = "INCOMPLETE"
-                node_badge_style = "badge-slate"
-            else:
-                node_status = "HEALTHY"
-                node_badge_style = "badge-success"
-
-            node_insights.append(
-                {
-                    "node_name": node,
-                    "status": node_status,
-                    "badge_style": node_badge_style,
-                    "has_potential_errors": node in nodes_with_errors,
-                    "has_threshold_breach": node_has_unmet_threshold,
-                    "is_healthy": (node_status == "HEALTHY"),
-                    "tests": node_tests,
-                }
-            )
+        node_insights = [
+            {
+                "node_name": health.node,
+                "status": health.status.value,
+                "badge_style": _NODE_BADGE_STYLES[health.status],
+                "has_potential_errors": health.node in nodes_with_errors,
+                "has_threshold_breach": health.has_threshold_breach,
+                "is_healthy": health.status == report_data.NodeStatus.HEALTHY,
+                "tests": [
+                    {
+                        "display_name": t.display_name,
+                        "status_str": _outcome_text(t.outcome),
+                        "status_detail": t.status_detail,
+                        "is_met": t.outcome == report_data.TestOutcome.MET,
+                    }
+                    for t in health.tests
+                ],
+            }
+            for health in node_health_list
+        ]
 
         healthy_count = sum(
             1 for n in node_insights if n["status"] == "HEALTHY"

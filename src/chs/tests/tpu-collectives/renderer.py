@@ -20,7 +20,11 @@ from rich.text import Text
 
 from chs.core.default_plugin.renderer import DefaultRenderer
 from chs.core.plugin_base import ColumnDef, PluginDetailReport, TableDataModel
-from chs.core.utils.rendering import extract_node_names, format_val
+from chs.core.utils.rendering import (
+    extract_node_names,
+    format_val,
+    is_event_metric,
+)
 from chs.protos import bill_of_health_pb2 as pb
 from chs.utils import create_styled_table
 
@@ -63,7 +67,7 @@ class TpuCollectivesRenderer(DefaultRenderer):
             ] = {}
 
             for m in res.metrics:
-                if m.key == "Peak Bandwidth (median)":
+                if m.key == "Peak Bandwidth (median)" or is_event_metric(m):
                     continue
 
                 ctx = (

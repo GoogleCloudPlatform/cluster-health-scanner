@@ -27,12 +27,19 @@ class TpuErrorDetector(BasicModifier):
     mode("standard", description="Standard TPU error detection mode")
     default_mode("standard")
 
+    figure_of_merit_context(
+        "pod_node",
+        regex=r".*CHS_POD_NODE:(?P<pod_node>[\w.-]+).*",
+        output_format="{pod_node}",
+    )
+
     figure_of_merit(
         "TPU OOM Error Detected",
         fom_regex=r"(?i)(?P<oom_error>.*(ResourceExhaustedError|Resource exhausted|Out of memory).*)",
         group_name="oom_error",
         units="",
         fom_type=FomType.INFO,
+        contexts=["pod_node"],
     )
 
     figure_of_merit(
@@ -41,22 +48,34 @@ class TpuErrorDetector(BasicModifier):
         group_name="host_mem_error",
         units="",
         fom_type=FomType.INFO,
+        contexts=["pod_node"],
+    )
+
+    figure_of_merit(
+        "TPU SDC Error Detected",
+        fom_regex=r"(?i)(?P<sdc_error>.*(SDC \(Bit flips\) Detected|CHECKSUM MISMATCH|Checksum check incomplete|Degenerate (?:chain )?result).*)",
+        group_name="sdc_error",
+        units="",
+        fom_type=FomType.INFO,
+        contexts=["pod_node"],
     )
 
     figure_of_merit(
         "TPU Hardware / Driver / Network Error Detected",
-        fom_regex=r"(?i)(?P<hardware_error>.*(TPU device reset|Hardware error|Failed to initialize PJRT client|Failed to initialize PJRT|PjRtClient|Collective operation timed out|ICI link failure|libtpu not found|PermissionError:.*(/dev/vfio|/dev/accel)|SDC \(Bit flips\) Detected|CHECKSUM MISMATCH|Checksum check incomplete|Degenerate (?:chain )?result|TearDownMesh|STOP_SESSION\s+failed).*)",
+        fom_regex=r"(?i)(?P<hardware_error>.*(TPU device reset|Hardware error|Failed to initialize PJRT client|Failed to initialize PJRT|PjRtClient|ICI link failure|TearDownMesh|STOP_SESSION\s+failed).*)",
         group_name="hardware_error",
         units="",
         fom_type=FomType.INFO,
+        contexts=["pod_node"],
     )
 
     figure_of_merit(
         "TPU/XLA Compilation Error Detected",
-        fom_regex=r"(?i)(?P<comp_error>.*(XlaRuntimeError|XLA compiler|failed to compile|Mesh geometry does not match physical devices|TypeError).*)",
+        fom_regex=r"(?i)(?P<comp_error>.*(XlaRuntimeError|XLA compiler|failed to compile|Mesh geometry does not match physical devices).*)",
         group_name="comp_error",
         units="",
         fom_type=FomType.INFO,
+        contexts=["pod_node"],
     )
 
     figure_of_merit(
@@ -65,14 +84,16 @@ class TpuErrorDetector(BasicModifier):
         group_name="profiler_error",
         units="",
         fom_type=FomType.INFO,
+        contexts=["pod_node"],
     )
 
     figure_of_merit(
         "TPU Environment / Configuration Error Detected",
-        fom_regex=r"(?i)(?P<env_config_error>.*(incompatible environment|command not found|No such file or directory).*)",
+        fom_regex=r"(?i)(?P<env_config_error>.*(incompatible environment|command not found|No such file or directory|libtpu not found|PermissionError:.*(/dev/vfio|/dev/accel)|TypeError).*)",
         group_name="env_config_error",
         units="",
         fom_type=FomType.INFO,
+        contexts=["pod_node"],
     )
 
     figure_of_merit(
@@ -81,4 +102,5 @@ class TpuErrorDetector(BasicModifier):
         group_name="bench_fail",
         units="",
         fom_type=FomType.INFO,
+        contexts=["pod_node"],
     )

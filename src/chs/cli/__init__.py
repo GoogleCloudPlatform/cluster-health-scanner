@@ -103,6 +103,7 @@ class ResultLocations:
 
     boh_html_uri: str | None = None
     boh_json_uri: str | None = None
+    boh_pdf_uri: str | None = None
 
 
 def handle_chs_exceptions(f):
@@ -334,12 +335,14 @@ def _resolve_result_locations(
     workspace_name: str,
     workspaces_dir: pathlib.Path,
 ) -> ResultLocations:
-    """Resolves display locations of the BoH HTML and BoH JSON.
+    """Resolves display locations of the BoH HTML, JSON and PDF.
 
     URIs cached in runs.json are preferred (no storage round-trips). If none
-    are cached, the run's storage provider is queried. For runs without remote
-    storage, artifacts are located on local disk. Local paths that no longer
-    exist are skipped, and the rest are formatted relative to cwd when under it.
+    are cached, the run's storage provider is queried for the HTML and JSON.
+    The PDF is never probed remotely: its URI comes from the runs.json cache
+    or the local search. For runs without remote storage, artifacts are
+    located on local disk. Local paths that no longer exist are skipped, and
+    the rest are formatted relative to cwd when under it.
 
     Args:
       run_data: Run entry dictionary from runs.json, or None.
@@ -348,7 +351,7 @@ def _resolve_result_locations(
       workspaces_dir: Path to the workspaces directory.
 
     Returns:
-      ResultLocations with boh_html_uri and boh_json_uri.
+      ResultLocations with boh_html_uri, boh_json_uri and boh_pdf_uri.
     """
     run_data = run_data or {}
 
@@ -361,6 +364,7 @@ def _resolve_result_locations(
 
     boh_html_uri = _existing_local_or_remote(run_data.get("boh_html_uri"))
     boh_json_uri = _existing_local_or_remote(run_data.get("boh_uri"))
+    boh_pdf_uri = _existing_local_or_remote(run_data.get("boh_pdf_uri"))
 
     if not (boh_html_uri or boh_json_uri) and run_provider:
         html_remote = f"bills_of_health/{workspace_name}.html"
@@ -392,10 +396,14 @@ def _resolve_result_locations(
         boh_json_uri = boh_json_uri or _find_local_artifact(
             "bill_of_health.json", *search_dirs
         )
+        boh_pdf_uri = boh_pdf_uri or _find_local_artifact(
+            "bill_of_health.pdf", *search_dirs
+        )
 
     return ResultLocations(
         boh_html_uri=_format_local_display_path(boh_html_uri),
         boh_json_uri=_format_local_display_path(boh_json_uri),
+        boh_pdf_uri=_format_local_display_path(boh_pdf_uri),
     )
 
 
@@ -433,23 +441,17 @@ def _archive_and_log(
         "bill_of_health.json", export_dir, ramble_manager.path
     )
 
+    local_pdf = _find_local_artifact(
+        "bill_of_health.pdf", export_dir, ramble_manager.path
+    )
+
     if storage_provider and all_uploads_succeeded:
-        if boh_html_path:
-            console.print(
-                f"[{theme.CHS_SUCCESS_STYLE}]Interactive health report "
-                f"saved at: {rendering.format_location(boh_html_path)}"
-                f"[/{theme.CHS_SUCCESS_STYLE}]",
-                soft_wrap=True,
-            )
-            updates["boh_html_uri"] = boh_html_path
-        if boh_json_path:
-            console.print(
-                f"[{theme.CHS_SUCCESS_STYLE}]Bill of Health saved at: "
-                f"{rendering.format_location(boh_json_path)}"
-                f"[/{theme.CHS_SUCCESS_STYLE}]",
-                soft_wrap=True,
-            )
-            updates["boh_uri"] = boh_json_path
+        html_path, json_path = boh_html_path, boh_json_path
+        pdf_path = (
+            storage_provider.get_uri(ramble_manager.boh_pdf_destination)
+            if local_pdf and ramble_manager.boh_pdf_uploaded
+            else local_pdf
+        )
         if ws_path:
             logger.debug(
                 "Workspace archived to: %s",
@@ -466,29 +468,24 @@ def _archive_and_log(
                 style=theme.CHS_WARNING_STYLE,
                 markup=False,
             )
-
         html_path = local_html or boh_html_path
         json_path = local_json or boh_json_path
+        pdf_path = local_pdf
 
-        display_html = _format_local_display_path(html_path)
-        display_json = _format_local_display_path(json_path)
-
-        if display_html:
+    for label, run_entry_key, location in (
+        ("Interactive health report", "boh_html_uri", html_path),
+        ("Bill of Health", "boh_uri", json_path),
+        ("PDF Bill of Health", "boh_pdf_uri", pdf_path),
+    ):
+        if location:
+            display = _format_local_display_path(location)
             console.print(
-                f"[{theme.CHS_SUCCESS_STYLE}]Interactive health report "
-                f"saved at: {rendering.format_location(display_html)}"
+                f"[{theme.CHS_SUCCESS_STYLE}]{label} saved at: "
+                f"{rendering.format_location(display)}"
                 f"[/{theme.CHS_SUCCESS_STYLE}]",
                 soft_wrap=True,
             )
-            updates["boh_html_uri"] = html_path
-        if display_json:
-            console.print(
-                f"[{theme.CHS_SUCCESS_STYLE}]Bill of Health saved at: "
-                f"{rendering.format_location(display_json)}"
-                f"[/{theme.CHS_SUCCESS_STYLE}]",
-                soft_wrap=True,
-            )
-            updates["boh_uri"] = json_path
+            updates[run_entry_key] = location
 
     if updates:
         ramble_manager.update_run_entry(updates)
@@ -864,6 +861,8 @@ def run_action(
     deadline: int | None = None,
     run_id: str | None = None,
     active_tests: list[str] | None = None,
+    verbose: bool = False,
+    experimental: bool = False,
 ) -> list[str] | None:
     """Validates parameters and orchestrates test suite execution.
 
@@ -876,6 +875,10 @@ def run_action(
       machine_type: The machine type of the cluster nodes (e.g., a3-high).
       dry_run: Set up the workspace but do not execute experiments.
       deadline: The deadline for the job in seconds.
+      verbose: Whether `chs -v` was given; it also turns on debug logging
+        while setting up, running and analyzing the tests.
+      experimental: Whether `--experimental` was given, enabling alpha and
+        beta features.
 
     Returns:
       A list of submitted job IDs.
@@ -892,7 +895,7 @@ def run_action(
     )
 
     ramble_manager = RambleManager(
-        workspaces_base_dir, workspace_name, run_id=run_id
+        workspaces_base_dir, workspace_name, run_id=run_id, debug=verbose
     )
 
     with _setup_workspace_logger(ramble_manager.path):
@@ -919,6 +922,7 @@ def run_action(
                     tests,
                     machine_type=machine_type,
                     deadline=deadline,
+                    experimental=experimental,
                 )
                 ramble_manager.setup_workspace()
 
@@ -942,12 +946,15 @@ def run_action(
 def _analyze_action(
     app_data: ChsAppData,
     run_id: str,
+    verbose: bool = False,
 ) -> str:
     """Analyzes results from a specific test run.
 
     Args:
       app_data: ChsAppData instance.
       run_id: The ID of the test run to analyze.
+      verbose: Whether `chs -v` was given; it also turns on debug logging
+        while setting up, running and analyzing the tests.
 
     Returns:
       The run_id of the analyzed test run.
@@ -961,7 +968,7 @@ def _analyze_action(
     workspace_name = app_data.resolve_run_id(run_id)
     telemetry.set_telemetry_run_id(workspace_name)
     ramble_manager = RambleManager(
-        workspaces_base_dir, workspace_name, run_id=run_id
+        workspaces_base_dir, workspace_name, run_id=run_id, debug=verbose
     )
 
     with _setup_workspace_logger(ramble_manager.path):
@@ -1220,6 +1227,7 @@ def _show_results(
                 tmp_file_path,
                 boh_html_uri=locations.boh_html_uri,
                 boh_json_uri=locations.boh_json_uri,
+                boh_pdf_uri=locations.boh_pdf_uri,
             )
             telemetry_reporting.record_test_results(viewer.boh)
             viewer.show_summary_and_details()
@@ -1236,6 +1244,7 @@ def _show_results(
         boh_path,
         boh_html_uri=locations.boh_html_uri,
         boh_json_uri=locations.boh_json_uri,
+        boh_pdf_uri=locations.boh_pdf_uri,
     )
 
     telemetry_reporting.record_test_results(viewer.boh)
@@ -1401,6 +1410,7 @@ def cli(ctx: click.Context, verbose: bool) -> None:
     """
     ctx.ensure_object(dict)
     ctx.obj["app_data"] = ChsAppData()
+    ctx.obj["verbose"] = verbose
     if verbose:
         logging.getLogger().setLevel(logging.DEBUG)
         for handler in logging.getLogger().handlers:
@@ -1644,7 +1654,7 @@ def list_machine_types(ctx: click.Context, tpu: bool, gpu: bool) -> bool:
         "also target single-host benchmarks across entire pools."
         "\n\n "
     ),
-    callback=validators.validate_non_empty_string,
+    callback=validators.validate_name_list,
 )
 @click.option(
     "--partitions",
@@ -1704,6 +1714,15 @@ def list_machine_types(ctx: click.Context, tpu: bool, gpu: bool) -> bool:
         "\n\n "
     ),
 )
+@click.option(
+    "--experimental",
+    is_flag=True,
+    help=(
+        "Enable features that are in alpha or beta. They may change or be "
+        "removed without notice."
+        "\n\n "
+    ),
+)
 @click.pass_obj
 @_handle_termination_signals(_interrupt_run)
 def run(
@@ -1719,6 +1738,7 @@ def run(
     run_id: str | None = None,
     storage_path: str | None = None,
     scheduler: str | None = None,
+    experimental: bool = False,
 ) -> RunExecutionResult:
     """Run tests or a suite on the specified cluster hardware.
 
@@ -1886,12 +1906,7 @@ def run(
                     f" '{machine_type}'."
                 )
 
-            try:
-                deadline = int(
-                    suite_cfg.get("deadline", resources.DEFAULT_DEADLINE)
-                )
-            except (ValueError, TypeError):
-                deadline = resources.DEFAULT_DEADLINE
+            deadline = utils.suites.get_suite_deadline(suite_cfg, machine_type)
 
             test_names = [t.get("name") for t in resolved_tests]
             logger.debug(
@@ -1928,10 +1943,10 @@ def run(
             if suite != "custom":
                 try:
                     s_cfg = load_suite(suite)
-                    deadline = int(
-                        s_cfg.get("deadline", resources.DEFAULT_DEADLINE)
+                    deadline = utils.suites.get_suite_deadline(
+                        s_cfg, machine_type
                     )
-                except (ValueError, TypeError, ex.SuiteNotFoundException):
+                except ex.SuiteNotFoundException:
                     pass
 
         if resources.is_tpu(machine_type) and scheduler_obj.nodes_arg:
@@ -2137,30 +2152,33 @@ def run(
     args_string = shlex.join(sys.argv[1:])
     command_statement = f"{cli_name} {args_string}".strip()
 
-    app_data.update_run(
-        workspace_name,
-        {
-            "run_id": run_id,
-            "workspace_name": workspace_name,
-            "workspace_path": os.path.join(workspaces_base_dir, workspace_name),
-            "submission_time": datetime.datetime.now(datetime.UTC).isoformat(),
-            "scheduler": scheduler_obj.name,
-            "machine_type": machine_type,
-            "command_statement": command_statement,
-            "storage": run_storage_config,
-            "node_to_instance_id": scheduler_obj.node_to_instance_id,
-            "deadline": deadline,
-            "tests": parsed_tests,
-            "suite": suite,
-            "is_tiered": is_tiered,
-            "active_tier": 1,
-            "active_tier_tests": active_tier_tests,
-            "submission_complete": False,
-            "export_logs_dir": _resolve_export_logs_dir(
-                custom_export_dir, workspace_name
-            ),
-        },
+    run_entry = {
+        "run_id": run_id,
+        "workspace_name": workspace_name,
+        "workspace_path": os.path.join(workspaces_base_dir, workspace_name),
+        "submission_time": datetime.datetime.now(datetime.UTC).isoformat(),
+        "scheduler": scheduler_obj.name,
+        "machine_type": machine_type,
+        "command_statement": command_statement,
+        "storage": run_storage_config,
+        "node_to_instance_id": scheduler_obj.node_to_instance_id,
+        "deadline": deadline,
+        "tests": parsed_tests,
+        "suite": suite,
+        "is_tiered": is_tiered,
+        "active_tier": 1,
+        "active_tier_tests": active_tier_tests,
+        "submission_complete": False,
+        "export_logs_dir": _resolve_export_logs_dir(
+            custom_export_dir, workspace_name
+        ),
+    }
+    cluster_metadata = scheduler_obj.get_cluster_metadata(
+        nodes_under_test, machine_type
     )
+    if cluster_metadata:
+        run_entry["cluster_metadata"] = cluster_metadata
+    app_data.update_run(workspace_name, run_entry)
 
     if is_tiered:
         tests_str = ", ".join(active_tier_tests)
@@ -2187,6 +2205,8 @@ def run(
                 deadline=deadline,
                 run_id=run_id,
                 active_tests=active_tier_tests if is_tiered else None,
+                verbose=obj.get("verbose", False),
+                experimental=experimental,
             )
 
         if not job_ids:
@@ -2220,7 +2240,7 @@ def run(
             )
 
         # Automatically trigger analysis
-        _analyze_action(app_data, run_id)
+        _analyze_action(app_data, run_id, verbose=obj.get("verbose", False))
 
     return result
 

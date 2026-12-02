@@ -34,7 +34,8 @@ from chs.exceptions import (
 from chs.schedulers import standalone
 from chs.schedulers.standalone import job_spec
 from chs.schedulers.standalone.host import GceInstance
-from chs.utils.lifecycle import JobStatus
+from chs.tpu_runtime_versions import TpuRuntimeVersions
+from chs.utils.lifecycle import JobState, JobStatus
 
 _INSTANCE = GceInstance(
     name="tpu-vm-1",
@@ -132,6 +133,32 @@ class NodesTest(StandaloneSchedulerTestCase):
         self.assertEqual(scheduler.node_to_zone, {"tpu-vm-1": "us-east5-b"})
         self.assertEqual(scheduler.project_id, "my-project")
         self.assertIs(schedulers.get_scheduler("standalone"), scheduler)
+
+    def test_cluster_metadata_reports_installed_tpu_runtime_versions(self):
+        """TPU tests run on the interpreter running CHS, so on its packages."""
+        scheduler = self._scheduler()
+        installed = TpuRuntimeVersions(jax="0.12.0", libtpu="0.0.50")
+        for versions, machine_type, expected in (
+            (
+                installed,
+                "ct6e-standard-4t",
+                {"jax_version": "0.12.0", "libtpu_version": "0.0.50"},
+            ),
+            (installed, "a3-megagpu-8g", {}),
+            (None, "ct6e-standard-4t", {}),
+        ):
+            with (
+                self.subTest(versions=versions, machine_type=machine_type),
+                mock.patch.object(
+                    standalone.tpu_runtime_versions,
+                    "installed",
+                    return_value=versions,
+                ),
+            ):
+                self.assertEqual(
+                    scheduler.get_cluster_metadata(["tpu-vm-1"], machine_type),
+                    expected,
+                )
 
     def test_rejects_remote_and_cluster_targets(self):
         for kwargs in (
@@ -297,6 +324,20 @@ class RunTest(StandaloneSchedulerTestCase):
         self.assertEqual(config["variants"]["workflow_manager"], "standalone")
         return config["variables"]
 
+    def test_write_ramble_config_turns_experimental_off_by_default(self):
+        self._started_scheduler()
+        self.assertEqual(self._variables()["chs_experimental"], "false")
+
+    def test_write_ramble_config_sets_chs_experimental(self):
+        self._scheduler().write_ramble_config(
+            self.configs,
+            tests=[{"name": "tpu-info"}],
+            machine_type="ct6e-standard-4t",
+            run_id="run-1",
+            experimental=True,
+        )
+        self.assertEqual(self._variables()["chs_experimental"], "true")
+
     def test_write_ramble_config_records_the_run_id(self):
         self._started_scheduler()
         with open(self.tmp + standalone.LOCK_PATH) as f:
@@ -350,14 +391,20 @@ class RunTest(StandaloneSchedulerTestCase):
 
         self.assertEqual(
             scheduler.poll_jobs(["a", "b"]),
-            {"a": JobStatus.RUNNING.value, "b": JobStatus.PENDING.value},
+            {
+                "a": JobState(JobStatus.RUNNING.value),
+                "b": JobState(JobStatus.PENDING.value),
+            },
         )
         self.backend.exit_code.side_effect = lambda spec: (
             0 if spec.job_name == "a" else None
         )
         self.assertEqual(
             scheduler.poll_jobs(["a", "b"]),
-            {"a": JobStatus.COMPLETED.value, "b": JobStatus.RUNNING.value},
+            {
+                "a": JobState(JobStatus.COMPLETED.value),
+                "b": JobState(JobStatus.RUNNING.value),
+            },
         )
         scheduler.fetch_job_log("a", os.path.join(self.tmp, "a.out"))
         self.backend.fetch_log.assert_called_once()

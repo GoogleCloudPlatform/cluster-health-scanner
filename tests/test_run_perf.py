@@ -39,6 +39,7 @@ from chs.protos import bill_of_health_pb2 as pb
 from chs.ramble_manager import RambleManager
 from chs.utils import k8s_client
 from chs.utils.app_data import ChsAppData
+from chs.utils.lifecycle import JobState
 
 # Imported for its guard: no test here may create a real Kubernetes client.
 from tests import k8s_fakes  # noqa: F401
@@ -933,6 +934,7 @@ class ShowResultsCachedUriTest(unittest.TestCase):
             self.boh_path,
             boh_html_uri="gs://bucket/bills_of_health/ws1.html",
             boh_json_uri="gs://bucket/bills_of_health/ws1.json",
+            boh_pdf_uri=None,
         )
 
     def test_cached_boh_uri_used_when_html_uri_absent(self):
@@ -948,6 +950,7 @@ class ShowResultsCachedUriTest(unittest.TestCase):
             self.boh_path,
             boh_html_uri=None,
             boh_json_uri="gs://bucket/bills_of_health/ws1.json",
+            boh_pdf_uri=None,
         )
 
     def test_falls_back_to_provider_exists_when_no_cached_uri(self):
@@ -963,6 +966,7 @@ class ShowResultsCachedUriTest(unittest.TestCase):
             self.boh_path,
             boh_html_uri="gs://bucket/bills_of_health/ws1.html",
             boh_json_uri="gs://bucket/bills_of_health/ws1.json",
+            boh_pdf_uri=None,
         )
 
     def test_falls_back_to_provider_when_run_entry_lacks_uris(self):
@@ -978,6 +982,7 @@ class ShowResultsCachedUriTest(unittest.TestCase):
             self.boh_path,
             boh_html_uri="gs://bucket/bills_of_health/ws1.html",
             boh_json_uri="gs://bucket/bills_of_health/ws1.json",
+            boh_pdf_uri=None,
         )
 
 
@@ -1005,7 +1010,8 @@ class AppDataDirtyCheckAndTerminalProtectionTest(unittest.TestCase):
             self.app_data, "_save_json", wraps=self.app_data._save_json
         ) as mock_save:
             self.app_data.update_run_status(
-                "run1", {"job1": "RUNNING", "job2": "RUNNING"}
+                "run1",
+                {"job1": JobState("RUNNING"), "job2": JobState("RUNNING")},
             )
 
         mock_save.assert_not_called()
@@ -1025,7 +1031,9 @@ class AppDataDirtyCheckAndTerminalProtectionTest(unittest.TestCase):
         with mock.patch.object(
             self.app_data, "_save_json", wraps=self.app_data._save_json
         ) as mock_save:
-            self.app_data.update_run_status("run1", {"job1": "COMPLETED"})
+            self.app_data.update_run_status(
+                "run1", {"job1": JobState("COMPLETED")}
+            )
 
         mock_save.assert_called_once()
         self.assertEqual(

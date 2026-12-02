@@ -28,10 +28,9 @@ import shutil
 import tempfile
 import threading
 import yaml
-import random
 
 
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
@@ -53,8 +52,9 @@ from chs.exceptions import (
     ChsSchedulerException,
     ChsValidationError,
 )
-from chs.utils.lifecycle import JobStatus
-from chs import image, resources
+from chs.utils.lifecycle import JobState, JobStatus, ReasonCode
+from chs import image, resources, tpu_runtime_versions
+from chs.testkit import context as testkit_context
 from chs.constants import (
     CHS_NAMESPACE,
     COMPONENT_LABEL,
@@ -63,22 +63,30 @@ from chs.constants import (
     DRA_API_VERSION,
     DYNAMIC_SINGLE_HOST_TOPOLOGY,
     GPU_CLAIM_TEMPLATE_SUFFIX,
+    GANG_SCHEDULING_TIMEOUT_SECONDS,
     INSTANCE_LABEL,
+    K8S_JOB_STARTUP_BUDGET_SEC,
     MANAGED_BY_CHS,
     MANAGED_BY_LABEL,
     NAMESPACE_DELETE_TIMEOUT_SEC,
     NVIDIA_GPU_DEVICE_CLASS,
     NVIDIA_GPU_DRA_DRIVER,
     NVIDIA_GPU_RESOURCE,
+    STOP_ON_POD_FAILURE_ANNOTATION,
     SUPPORTED_DYNAMIC_SLICE_TOPOLOGY,
     WORKER_COMPONENT,
 )
 
 _BUSY_NODES_BATCH_SIZE = 32
-_BUSY_NODES_MAX_RETRIES = 3
-_MAX_NODES_UNDER_TEST = 500
+_MAX_NODES_UNDER_TEST = 4500
 
-GANG_SCHEDULING_TIMEOUT_SECONDS = 300
+_IMAGE_PULL_ERROR_GRACE_SECONDS = 60
+_IMAGE_PULL_ERROR_REASONS = frozenset(
+    {"ErrImagePull", "ImagePullBackOff", "InvalidImageName"}
+)
+_TIMEOUT_EXIT_CODE = 124
+_POLICY_FAILURE_REASONS = frozenset({"PodFailurePolicy", "FailedIndexes"})
+_TEST_TIMEOUT_EXIT_RE = re.compile(r"(?i)\bexit code 124\b")
 
 _JOB_NAME_LABEL = "batch.kubernetes.io/job-name"
 _JOB_COMPLETION_INDEX_LABEL = "batch.kubernetes.io/job-completion-index"
@@ -91,9 +99,16 @@ _UNUSABLE_SLICE_STATES = _FAILED_SLICE_STATES | {
     "INCOMPLETE",
 }
 _CHS_SELECTOR = f"{MANAGED_BY_LABEL}={MANAGED_BY_CHS}"
+_WORKER_SELECTOR = f"{_CHS_SELECTOR},{COMPONENT_LABEL}={WORKER_COMPONENT}"
+_NODEPOOL_LABEL = "cloud.google.com/gke-nodepool"
+# Lists with resourceVersion "0" are served from the API server's watch
+# cache instead of etcd: they do not scan every object in the cluster (pods
+# are indexed by spec.nodeName), and may lag by well under a second.
+_FROM_WATCH_CACHE = {"resource_version": "0"}
 _TOPOLOGY_MODE_LABEL = "cloud.google.com/gke-accelerator-topology-mode"
 _TPU_ACCELERATOR_LABEL = "cloud.google.com/gke-tpu-accelerator"
 _TPU_TOPOLOGY_LABEL = "cloud.google.com/gke-tpu-topology"
+_TPU_CHIP_IDS_ANNOTATION = "node.gke.io/tpu-chip-ids"
 _PARTITION_LABEL_PREFIX = "cloud.google.com/gke-tpu-partition-"
 _TPU7X_PARTITION_TOPOLOGIES = ("2x2x1", "2x2x2", "2x2x4", "2x4x4", "4x4x4")
 _PARTITION_ID_LABELS = tuple(
@@ -120,7 +135,6 @@ _COMPUTE_DOMAIN_VERSION = "v1beta1"
 _GCE_PROVIDER_ID_RE = re.compile(r"^gce://([^/]+)/([^/]+)/([^/]+)$")
 
 _API_MAX_CONCURRENCY = 32
-_APPLY_ATTEMPTS = 5
 _CUSTOM_RESOURCE_PLURALS = {
     "ComputeDomain": "computedomains",
     "ResourceClaimTemplate": "resourceclaimtemplates",
@@ -182,32 +196,110 @@ def _apply_object(obj: dict) -> None:
         )
 
 
-def _is_retryable(error: k8s_client.KubeError) -> bool:
-    return error.status is None or error.status == 429 or error.status >= 500
-
-
-def _with_retries(call: Callable[[], None], description: str) -> None:
-    """Runs the Kubernetes API call, retrying throttling and server errors."""
-    for attempt in range(1, _APPLY_ATTEMPTS + 1):
-        try:
-            call()
-            return
-        except k8s_client.KubeError as e:
-            if attempt == _APPLY_ATTEMPTS or not _is_retryable(e):
-                raise
-            delay = 2 ** (attempt - 1)
-            logger.debug(
-                "Retrying %s in %d seconds. Error: %s", description, delay, e
-            )
-            time.sleep(delay)
-
-
 def _apply_objects(objects: list[dict]) -> None:
     for obj in objects:
-        _with_retries(
-            lambda: _apply_object(obj),
-            f"{obj['kind']} '{obj['metadata']['name']}'",
-        )
+        _apply_object(obj)
+
+
+def _has_started(pod: dict) -> bool:
+    """Returns whether any of the pod's main containers has ever started."""
+    for container in pod.get("status", {}).get("containerStatuses") or []:
+        state = container.get("state", {})
+        if state.get("running") or (state.get("terminated") or {}).get(
+            "startedAt"
+        ):
+            return True
+    return False
+
+
+def _timed_out(pod: dict) -> bool:
+    """Returns whether one of the pod's main containers exited with 124."""
+    return any(
+        (container.get("state", {}).get("terminated") or {}).get("exitCode")
+        == _TIMEOUT_EXIT_CODE
+        for container in pod.get("status", {}).get("containerStatuses") or []
+    )
+
+
+def _stops_on_pod_failure(job: dict) -> bool:
+    """Returns whether CHS stops the Job once one of its pods fails."""
+    annotations = job.get("metadata", {}).get("annotations") or {}
+    return annotations.get(STOP_ON_POD_FAILURE_ANNOTATION) == "true"
+
+
+def _is_running(pod: dict) -> bool:
+    """Returns whether any of the pod's main containers is running."""
+    return any(
+        container.get("state", {}).get("running")
+        for container in pod.get("status", {}).get("containerStatuses") or []
+    )
+
+
+def _image_pull_error(pod: dict) -> str | None:
+    """Returns the image pull error of one of the pod's containers, if any."""
+    status = pod.get("status", {})
+    for container in (status.get("initContainerStatuses") or []) + (
+        status.get("containerStatuses") or []
+    ):
+        waiting = container.get("state", {}).get("waiting") or {}
+        if waiting.get("reason") in _IMAGE_PULL_ERROR_REASONS:
+            message = waiting.get("message")
+            return (
+                f"{waiting['reason']}: {message}"
+                if message
+                else waiting["reason"]
+            )
+    return None
+
+
+def _scheduled_seconds(pod: dict, now: datetime.datetime) -> float:
+    """Returns the seconds since the pod got a node, or since its creation."""
+    for condition in pod.get("status", {}).get("conditions") or []:
+        if (
+            condition.get("type") == "PodScheduled"
+            and condition.get("status") == "True"
+            and condition.get("lastTransitionTime")
+        ):
+            since = datetime.datetime.fromisoformat(
+                condition["lastTransitionTime"]
+            )
+            return (now - since).total_seconds()
+    return _pod_age_seconds(pod, now)
+
+
+def _pod_age_seconds(pod: dict, now: datetime.datetime) -> float:
+    """Returns the seconds from the pod's creation until now."""
+    created = datetime.datetime.fromisoformat(
+        pod["metadata"]["creationTimestamp"]
+    )
+    return (now - created).total_seconds()
+
+
+def _node_taken_message(busy: list[str], taken: dict[str, str]) -> str:
+    """Returns a log message naming the busy nodes and the pods using them."""
+    pods = ", ".join(taken[node] for node in busy)
+    if len(busy) == 1:
+        return f"Node {busy[0]} is used by another workload (pod {pods})"
+    return f"Nodes {', '.join(busy)} are used by other workloads (pods {pods})"
+
+
+def _failed_condition(job: dict) -> dict:
+    """Returns the Job's Failed or FailureTarget condition, or {}."""
+    return (
+        _job_condition(job, "Failed")
+        or _job_condition(job, "FailureTarget")
+        or {}
+    )
+
+
+def _failure_reason(job: dict) -> str:
+    """Returns the reason the Job failed, or ""."""
+    return _failed_condition(job).get("reason", "")
+
+
+def _failure_message(job: dict) -> str:
+    """Returns the message of the Job's failure, or ""."""
+    return _failed_condition(job).get("message", "")
 
 
 def _job_condition(job: dict, condition_type: str) -> dict | None:
@@ -245,14 +337,26 @@ def _has_nvidia_gpus(resources_map: dict | None) -> bool:
         return False
 
 
+def _expected_slice_hosts(
+    topology: str | None, allocatable: dict | None
+) -> int | None:
+    """Returns host count implied by topology and google.com/tpu, if known."""
+    try:
+        chips = math.prod(int(dim) for dim in (topology or "").split("x"))
+        per_host = int((allocatable or {}).get("google.com/tpu", 0))
+        if chips <= 0 or per_host <= 0:
+            return None
+        if chips <= per_host:
+            return 1
+        return chips // per_host if chips % per_host == 0 else None
+    except (ValueError, TypeError):
+        return None
+
+
 def _is_single_host_slice(
     topology: str | None, allocatable: dict | None
 ) -> bool:
-    try:
-        chips = math.prod(int(dim) for dim in (topology or "").split("x"))
-        return chips <= int((allocatable or {}).get("google.com/tpu", 0))
-    except Exception:
-        return False
+    return _expected_slice_hosts(topology, allocatable) == 1
 
 
 def _node_name(node: dict) -> str | None:
@@ -358,6 +462,13 @@ def _holds_partitions(tpu_slice: dict) -> bool:
     return _slice_state(tpu_slice) not in _FAILED_SLICE_STATES
 
 
+def _nodepool(node: dict) -> str | None:
+    """Returns the name of the GKE node pool the node is in."""
+    return ((node.get("metadata") or {}).get("labels") or {}).get(
+        _NODEPOOL_LABEL
+    )
+
+
 def _partition_ids(node: dict) -> set[str]:
     """Returns the IDs of every TPU partition, of any shape, the node is in."""
     labels = node.get("metadata", {}).get("labels") or {}
@@ -389,6 +500,23 @@ def _record_subslice_node(
             topology=DYNAMIC_SINGLE_HOST_TOPOLOGY,
             partition_id=partition_id,
         )
+
+
+def _node_tpu_topology(
+    node: str,
+    labels: dict[str, str],
+    subslice_nodes: set[str],
+    pool_to_topology: dict[str, str],
+) -> str:
+    """Returns the TPU topology the run tested a GKE node as.
+
+    Mirrors the tpu_topology given to the node's experiments: a dynamic
+    single-host sub-slice, else its pool's topology.
+    """
+    if node in subslice_nodes:
+        return DYNAMIC_SINGLE_HOST_TOPOLOGY
+    nodepool = labels.get(_NODEPOOL_LABEL, "").strip()
+    return pool_to_topology.get(nodepool, "")
 
 
 def _record_pool_node(
@@ -506,6 +634,7 @@ class TpuSliceData:
     provision_only_nodes: set[str] = field(default_factory=set)
     single_host_slices: dict[str, SliceSpec] = field(default_factory=dict)
     single_host_pools: set[str] = field(default_factory=set)
+    pool_expected_hosts: dict[str, int] = field(default_factory=dict)
 
     def purge_pool(self, pool: str) -> None:
         """Forgets the pool and its nodes so that no test targets them."""
@@ -515,6 +644,7 @@ class TpuSliceData:
         self.dynamic_slice_partitions.pop(pool, None)
         self.pool_to_accelerator.pop(pool, None)
         self.single_host_pools.discard(pool)
+        self.pool_expected_hosts.pop(pool, None)
 
 
 def boolean_representer(dumper, data):
@@ -557,11 +687,14 @@ class KubernetesScheduler(BaseScheduler):
         self._gpu_dra_mode: tuple[frozenset[str], bool] | None = None
         self._caching_dra_holders = False
         self._dra_holders_cache: dict[str, str] | None = None
+        self._all_nodes: list[dict] | None = None
         self._cluster_name: str | None = None
         self._tpu_slice_data: TpuSliceData | None = None
         self._subslice_nodes: set[str] = set()
         self._run_id: str | None = None
         self.workspace_config_dir: str | None = None
+        self._image_pull_errors_since: dict[str, float] = {}
+        self._jobs_to_stop: set[str] = set()
 
     def _resolve_project_id(self, node: str) -> str:
         """Resolves GCP project ID from Kubernetes node providerID or ADC."""
@@ -769,8 +902,9 @@ class KubernetesScheduler(BaseScheduler):
 
     def _delete_job_dependents(self, job_ids: list[str]) -> None:
         """Deletes SSH Secrets, ComputeDomains, and ResourceClaimTemplates."""
-        for job_id in job_ids:
-            self._delete_secret(f"{job_id}-ssh")
+        k8s_client.map_concurrently(
+            self._delete_secret, [f"{job_id}-ssh" for job_id in job_ids]
+        )
         self._delete_compute_domains_by_name(
             [f"{job_id}-cd" for job_id in job_ids]
         )
@@ -805,8 +939,11 @@ class KubernetesScheduler(BaseScheduler):
                 e,
             )
             return False
-        results = [self._delete_secret(name) for name in _object_names(secrets)]
-        return all(results)
+        return all(
+            k8s_client.map_concurrently(
+                self._delete_secret, _object_names(secrets)
+            )
+        )
 
     def _delete_compute_domains_by_name(self, names: list[str]) -> bool:
         """Deletes the named ComputeDomains; returns whether it succeeded."""
@@ -1017,29 +1154,20 @@ class KubernetesScheduler(BaseScheduler):
 
     @staticmethod
     def _list_pods_on_node(node_name: str) -> list[dict]:
-        """Lists the unfinished pods on a node, retrying failed calls."""
+        """Lists the unfinished pods on a node."""
         field_selector = (
             f"spec.nodeName={node_name},"
             "status.phase!=Succeeded,status.phase!=Failed"
         )
-
-        for attempt in range(_BUSY_NODES_MAX_RETRIES):
-            try:
-                pods = k8s_client.list_pods(field_selector=field_selector)
-                break
-            except k8s_client.KubeError as e:
-                if attempt == _BUSY_NODES_MAX_RETRIES - 1:
-                    raise ChsSchedulerException(
-                        "Failed to communicate with API server for "
-                        f"node {node_name} "
-                        f"after {_BUSY_NODES_MAX_RETRIES} attempts. Error: {e}"
-                    ) from e
-
-                # Exponential backoff with jitter to prevent thundering herd
-                backoff = (2**attempt) + random.uniform(0, 1)
-                time.sleep(backoff)
-
-        return pods
+        try:
+            return k8s_client.list_pods(
+                field_selector=field_selector, **_FROM_WATCH_CACHE
+            )
+        except k8s_client.KubeError as e:
+            raise ChsSchedulerException(
+                "Failed to communicate with API server for "
+                f"node {node_name}. Error: {e}"
+            ) from e
 
     def _get_dra_gpu_pool_nodes(self) -> dict[str, str]:
         """Maps each NVIDIA GPU ResourceSlice pool to the node it is on.
@@ -1184,7 +1312,7 @@ class KubernetesScheduler(BaseScheduler):
             raise ChsSchedulerException(
                 f"Targeting {len(target_nodes)} nodes exceeds the maximum "
                 f"allowed batch size of {_MAX_NODES_UNDER_TEST}. "
-                f"Please narrow the test scope to less than "
+                f"Please narrow the test scope to at most "
                 f"{_MAX_NODES_UNDER_TEST} nodes at a time."
             )
 
@@ -1259,28 +1387,35 @@ class KubernetesScheduler(BaseScheduler):
                 return f"{metadata.get('namespace')}/{metadata.get('name')}"
         return None
 
+    def _list_all_nodes(self) -> list[dict]:
+        """Lists every node of the cluster once per scheduler."""
+        if self._all_nodes is None:
+            self._all_nodes = k8s_client.list_nodes(**_FROM_WATCH_CACHE)
+        return self._all_nodes
+
     def _fetch_raw_node_resources(self) -> list[dict]:
         """Fetches raw node resource dictionaries from the Kubernetes API."""
         if self._resolved_node_resources is not None:
             return self._resolved_node_resources
 
-        label_selector = None
-        if self.nodepools_arg:
-            pools = [
-                p.strip() for p in self.nodepools_arg.split(",") if p.strip()
-            ]
-            if pools:
-                pools_str = ",".join(pools)
-                label_selector = (
-                    f"cloud.google.com/gke-nodepool in ({pools_str})"
-                )
-        else:
-            label_selector = "cloud.google.com/gke-nodepool!=system"
-
+        pools = [
+            p.strip()
+            for p in (self.nodepools_arg or "").split(",")
+            if p.strip()
+        ]
         try:
-            node_resources = k8s_client.list_nodes(
-                label_selector=label_selector
-            )
+            if pools:
+                # Only the requested pools' nodes, selected by the API server.
+                node_resources = k8s_client.list_nodes(
+                    label_selector=f"{_NODEPOOL_LABEL} in ({','.join(pools)})",
+                    **_FROM_WATCH_CACHE,
+                )
+            else:
+                node_resources = [
+                    node
+                    for node in self._list_all_nodes()
+                    if _nodepool(node) != "system"
+                ]
         except k8s_client.KubeError as e:
             raise ChsSchedulerException(
                 f"Failed to get nodes to determine availability: {e}"
@@ -1306,17 +1441,9 @@ class KubernetesScheduler(BaseScheduler):
                     NVIDIA_GPU_DRA_DRIVER,
                 )
 
-        if self.nodepools_arg:
-            requested_pools = {
-                p.strip() for p in self.nodepools_arg.split(",") if p.strip()
-            }
-            found_pools = set()
-            for node in resolved_resources:
-                labels = (node.get("metadata") or {}).get("labels") or {}
-                pool = labels.get("cloud.google.com/gke-nodepool")
-                if pool:
-                    found_pools.add(pool)
-            missing_pools = requested_pools - found_pools
+        if pools:
+            found_pools = {_nodepool(node) for node in resolved_resources}
+            missing_pools = set(pools) - found_pools
             if missing_pools:
                 missing_str = ", ".join(sorted(missing_pools))
                 raise ChsValidationError(
@@ -1396,14 +1523,16 @@ class KubernetesScheduler(BaseScheduler):
             else:
                 _record_pool_node(data, unhealthy_pools, node_name, labels)
                 pool = data.node_to_pool.get(node_name)
-                if (
-                    pool
-                    and not is_provision_only
-                    and _is_single_host_slice(
-                        labels.get(_TPU_TOPOLOGY_LABEL), allocatable
-                    )
-                ):
-                    data.single_host_pools.add(pool)
+                if pool:
+                    pool_topo = data.pool_to_topology.get(pool)
+                    expected = _expected_slice_hosts(pool_topo, allocatable)
+                    if (
+                        expected is not None
+                        and pool not in data.pool_expected_hosts
+                    ):
+                        data.pool_expected_hosts[pool] = expected
+                    if not is_provision_only and expected == 1:
+                        data.single_host_pools.add(pool)
 
         if unhealthy_pools:
             logger.warning(
@@ -1428,7 +1557,7 @@ class KubernetesScheduler(BaseScheduler):
             try:
                 cluster_nodes = {
                     node.get("metadata", {}).get("name")
-                    for node in k8s_client.list_nodes()
+                    for node in self._list_all_nodes()
                 }
             except k8s_client.KubeError as e:
                 raise ChsSchedulerException(
@@ -1622,6 +1751,144 @@ class KubernetesScheduler(BaseScheduler):
             nodepool_count=None if self.nodes_arg else len(pools),
         )
 
+    def get_accelerator_ids(self, nodes: list[str]) -> dict[str, list[str]]:
+        """Reads TPU chip IDs from the annotations of the node objects."""
+        accelerator_ids = {}
+        for node in self._get_node_objects(nodes):
+            metadata = node.get("metadata", {})
+            annotation = (metadata.get("annotations") or {}).get(
+                _TPU_CHIP_IDS_ANNOTATION, ""
+            )
+            chip_ids = [i.strip() for i in annotation.split(",") if i.strip()]
+            if chip_ids:
+                accelerator_ids[metadata["name"]] = chip_ids
+        return accelerator_ids
+
+    def get_tpu_slices_tested(self, nodes: list[str]) -> list[dict]:
+        """Returns the multi-host node pools that the run tests whole.
+
+        A pool counts only if every node of it is tested as part of the
+        pool: --nodes runs, single-host pools, dynamic sub-slices and
+        partially targeted pools are tested host by host and are not
+        reported as slices.
+        """
+        if self.nodes_arg:
+            return []
+        data = self._get_tpu_slices()
+        tested = set(nodes) - self._subslice_nodes
+        pools = {data.node_to_pool[n] for n in tested if n in data.node_to_pool}
+        slices = []
+        for pool in sorted(pools - data.single_host_pools):
+            pool_nodes = set(data.pools[pool])
+            expected = data.pool_expected_hosts.get(pool)
+            if (
+                len(pool_nodes) > 1
+                and pool_nodes <= tested
+                and (expected is None or len(pool_nodes) == expected)
+            ):
+                slices.append(
+                    {
+                        "topology": data.pool_to_topology.get(pool, "unknown"),
+                        "nodes": sorted(pool_nodes),
+                    }
+                )
+        return slices
+
+    def get_host_metadata(self, nodes: list[str]) -> dict[str, dict[str, str]]:
+        """Returns nodepool, GCE instance ID, and TPU topology per GKE node."""
+        if not nodes:
+            return {}
+        objects_by_name = {
+            o["metadata"]["name"]: o
+            for o in self._get_node_objects(nodes)
+            if o.get("metadata", {}).get("name")
+        }
+        pool_topologies = (
+            self._tpu_slice_data.pool_to_topology
+            if self._tpu_slice_data
+            else {}
+        )
+        metadata_map: dict[str, dict[str, str]] = {}
+        need_gce = []
+        for node in nodes:
+            obj = objects_by_name.get(node, {})
+            meta = obj.get("metadata", {})
+            labels = meta.get("labels") or {}
+            annotations = meta.get("annotations") or {}
+            entry: dict[str, str] = {}
+            nodepool = labels.get("cloud.google.com/gke-nodepool", "").strip()
+            if nodepool:
+                entry["nodepool"] = nodepool
+            topo = _node_tpu_topology(
+                node, labels, self._subslice_nodes, pool_topologies
+            )
+            if topo:
+                entry["tpu_topology"] = topo
+            inst_id = annotations.get(
+                "container.googleapis.com/instance_id", ""
+            ) or self.node_to_instance_id.get(node, "")
+            if inst_id and inst_id != node:
+                entry["instance_id"] = str(inst_id)
+            else:
+                need_gce.append(node)
+            if entry:
+                metadata_map[node] = entry
+        if need_gce and self._instances_info:
+            for node in need_gce:
+                info = self._instances_info.get(node) or {}
+                inst_id = info.get("instance_id")
+                if (
+                    inst_id
+                    and not str(inst_id).startswith("default-")
+                    and str(inst_id) != node
+                ):
+                    metadata_map.setdefault(node, {})["instance_id"] = str(
+                        inst_id
+                    )
+        return metadata_map
+
+    def get_cluster_metadata(
+        self, nodes: list[str], machine_type: str
+    ) -> dict[str, str]:
+        """Returns the GKE version of the nodes, plus JAX and libtpu on TPU.
+
+        TPU pods run the published CHS image, which is built from the pins
+        that tpu_runtime_versions saved when CHS was built.
+        """
+        metadata = {}
+        if gke_version := self._gke_version_of(nodes):
+            metadata["gke_version"] = gke_version
+        if resources.is_tpu(resources.normalize_machine_type(machine_type)):
+            if versions := tpu_runtime_versions.load():
+                metadata["jax_version"] = versions.jax
+                metadata["libtpu_version"] = versions.libtpu
+        return metadata
+
+    def _gke_version_of(self, nodes: list[str]) -> str:
+        """Returns the GKE version that the nodes run, e.g. 1.36.4-gke.2377000.
+
+        It is the kubelet version of the node objects already fetched for the
+        run, so reading it makes no API call. Distinct versions are listed
+        oldest first, and "" means no version could be read.
+        """
+        try:
+            node_objects = self._get_node_objects(nodes)
+        except (
+            ChsSchedulerException,
+            ChsValidationError,
+            k8s_client.KubeError,
+            OSError,
+        ) as e:
+            logger.debug("Could not read the GKE version of the nodes: %s", e)
+            return ""
+        versions = set()
+        for node in node_objects:
+            node_info = (node.get("status") or {}).get("nodeInfo") or {}
+            version = (node_info.get("kubeletVersion") or "").strip()
+            if version:
+                versions.add(version.removeprefix("v"))
+        return ", ".join(sorted(versions, key=lambda v: (_gke_version(v), v)))
+
     def get_topology(self) -> dict[str, dict[str, list[str]]]:
         """Discovers network topology from the labels of the node objects."""
         nodes = self.get_nodes_under_test()
@@ -1631,6 +1898,7 @@ class KubernetesScheduler(BaseScheduler):
         try:
             items = self._get_node_objects(nodes)
             topology = defaultdict(lambda: defaultdict(list))
+            instances_info = None
             for item in items:
                 metadata = item.get("metadata", {})
                 name = metadata.get("name")
@@ -1638,9 +1906,9 @@ class KubernetesScheduler(BaseScheduler):
                 block = labels.get("cloud.google.com/gce-topology-block")
                 subblock = labels.get("cloud.google.com/gce-topology-subblock")
                 if not (block and subblock):
-                    instance_info = self._get_instances_info(nodes).get(
-                        name, {}
-                    )
+                    if instances_info is None:
+                        instances_info = self._get_instances_info(nodes)
+                    instance_info = instances_info.get(name, {})
                     block = block or instance_info.get("block")
                     subblock = subblock or instance_info.get("subblock")
 
@@ -1773,6 +2041,7 @@ class KubernetesScheduler(BaseScheduler):
         deadline: int | None = None,
         run_id: str | None = None,
         images_dir: str | None = None,
+        experimental: bool = False,
     ) -> None:
         self.workspace_config_dir = workspace_config_dir
         nodes = self.get_nodes_under_test()
@@ -1812,6 +2081,7 @@ class KubernetesScheduler(BaseScheduler):
         variables["default_interface_name"] = default_interface_name
         variables["all_interfaces_json"] = json.dumps(all_interfaces)
         variables["chs_run_id"] = run_id
+        variables["chs_experimental"] = "true" if experimental else "false"
         variables["use_gpu_dra"] = (
             "true"
             if self._is_gpu_dra_enabled(machine_type, nodes or [])
@@ -1858,6 +2128,16 @@ class KubernetesScheduler(BaseScheduler):
 
         self._write_topology_json(workspace_config_dir)
 
+        testkit_context.write_inventory(
+            workspace_config_dir,
+            {
+                key: variables.pop(key)
+                for key in testkit_context.INVENTORY_KEYS
+                if key in variables
+            },
+        )
+        variables["nodes"] = []
+
         with open(os.path.join(workspace_config_dir, "ramble.yaml"), "w") as f:
             yaml.dump(config, f, default_flow_style=False, sort_keys=False)
 
@@ -1866,10 +2146,10 @@ class KubernetesScheduler(BaseScheduler):
         """Returns the JobStatus value of a batch/v1 Job."""
         if _job_condition(job, "Complete"):
             return JobStatus.COMPLETED.value
-        failed = _job_condition(job, "Failed")
+        failed = _failed_condition(job)
         if failed:
             if failed.get("reason") == "DeadlineExceeded":
-                return JobStatus.TIMEOUT.value
+                return JobStatus.DEADLINE.value
             return JobStatus.UNKNOWN.value
         status = job.get("status", {})
         if status.get("active", 0) == 0:
@@ -1889,16 +2169,19 @@ class KubernetesScheduler(BaseScheduler):
                 e,
             )
             return {j: JobStatus.UNKNOWN.value for j in job_ids}
-        return self._statuses_from_jobs(jobs, job_ids)
+        return {
+            job_id: state.status
+            for job_id, state in self._states_from_jobs(jobs, job_ids).items()
+        }
 
-    def poll_jobs(self, job_ids: list[str]) -> dict[str, str]:
-        """Starts waiting Jobs with free nodes and returns job statuses."""
+    def poll_jobs(self, job_ids: list[str]) -> dict[str, JobState]:
+        """Starts waiting Jobs with free nodes and returns their states."""
         # One admission pass checks nodes for other workloads repeatedly, so
         # it reuses one listing of the DRA ResourceClaims.
         with self._caching_dra_gpu_holders():
             return self._poll_jobs(job_ids)
 
-    def _poll_jobs(self, job_ids: list[str]) -> dict[str, str]:
+    def _poll_jobs(self, job_ids: list[str]) -> dict[str, JobState]:
         if not job_ids:
             return {}
         try:
@@ -1907,7 +2190,7 @@ class KubernetesScheduler(BaseScheduler):
             raise ChsSchedulerException(
                 f"Failed to list the CHS Jobs: {e}"
             ) from e
-        statuses = self._statuses_from_jobs(jobs, job_ids)
+        states = self._states_from_jobs(jobs, job_ids)
         queue = list(job_ids)
         checked = set()
         taken = {}
@@ -1926,43 +2209,128 @@ class KubernetesScheduler(BaseScheduler):
             if not blocked:
                 break
             for name in blocked:
-                busy = sorted(nodes_by_job[name].intersection(taken))
                 logger.warning(
-                    "Job '%s' was not started because node %s is now used by "
-                    "another workload (pod %s).",
+                    "Job '%s' was not started. %s.",
                     name,
-                    ", ".join(busy),
-                    ", ".join(taken[node] for node in busy),
+                    _node_taken_message(
+                        sorted(nodes_by_job[name].intersection(taken)), taken
+                    ),
                 )
-                statuses[name] = JobStatus.DEADLINE.value
+                states[name] = JobState(
+                    JobStatus.DEADLINE.value, ReasonCode.NODE_BUSY
+                )
             skipped += blocked
             # Skipped Jobs hold no nodes, so the Jobs behind them may start.
             queue = [name for name in queue if name not in blocked]
         self._start_jobs(to_start)
         if skipped:
             self.cancel_jobs(skipped)
-        return statuses
+        return states
 
     @staticmethod
     def _list_jobs() -> list[dict]:
         return k8s_client.list_jobs(namespace=CHS_NAMESPACE)
 
-    def _statuses_from_jobs(
+    def _states_from_jobs(
         self, jobs: list[dict], job_ids: list[str]
-    ) -> dict[str, str]:
-        statuses = {j: JobStatus.UNKNOWN.value for j in job_ids}
+    ) -> dict[str, JobState]:
+        """Returns the states of the given Jobs, found in the listed Jobs."""
+        states = {j: JobState(JobStatus.UNKNOWN.value) for j in job_ids}
+        past_deadline = {}
+        failed_by_policy = {}
         try:
             for job in jobs:
                 job_id = job.get("metadata", {}).get("name")
-                if job_id in statuses:
-                    statuses[job_id] = self._evaluate_job_status(job)
+                if job_id in states:
+                    status = self._evaluate_job_status(job)
+                    states[job_id] = JobState(status)
+                    if status == JobStatus.DEADLINE:
+                        past_deadline[job_id] = job
+                    elif _failure_reason(job) in _POLICY_FAILURE_REASONS:
+                        failed_by_policy[job_id] = job
+                    elif _stops_on_pod_failure(job) and job.get(
+                        "status", {}
+                    ).get("failed"):
+                        self._jobs_to_stop.add(job_id)
+                        failed_by_policy[job_id] = job
         except (AttributeError, TypeError) as e:
             logger.warning(
                 "Failed to retrieve the current execution statuses "
                 "for the scheduled Jobs. Error: %s",
                 e,
             )
-        return statuses
+        if past_deadline or failed_by_policy:
+            pods_by_job = self._pods_by_job([*past_deadline, *failed_by_policy])
+            states.update(
+                self._past_deadline_states(past_deadline, pods_by_job)
+            )
+            states.update(
+                self._policy_failure_states(failed_by_policy, pods_by_job)
+            )
+        return states
+
+    @staticmethod
+    def _policy_failure_states(
+        jobs: dict[str, dict], pods_by_job: dict[str, list[dict]] | None
+    ) -> dict[str, JobState]:
+        """Returns TIMEOUT for Jobs whose pod exited 124, else UNKNOWN."""
+        states = {}
+        for job_id, job in jobs.items():
+            if pods_by_job is None:
+                timed_out = bool(
+                    _TEST_TIMEOUT_EXIT_RE.search(_failure_message(job))
+                )
+            else:
+                timed_out = any(map(_timed_out, pods_by_job.get(job_id, [])))
+            status = JobStatus.TIMEOUT if timed_out else JobStatus.UNKNOWN
+            states[job_id] = JobState(status.value)
+        return states
+
+    @staticmethod
+    def _past_deadline_states(
+        jobs: dict[str, dict], pods_by_job: dict[str, list[dict]] | None
+    ) -> dict[str, JobState]:
+        """Returns TIMEOUT if all pods started, else DEADLINE."""
+        if pods_by_job is None:
+            return {
+                job_id: JobState(
+                    JobStatus.DEADLINE.value, ReasonCode.STATUS_UNAVAILABLE
+                )
+                for job_id in jobs
+            }
+        started = {
+            job_id
+            for job_id, job in jobs.items()
+            if sum(map(_has_started, pods_by_job.get(job_id, [])))
+            >= job.get("spec", {}).get("completions", 1)
+        }
+        states = {}
+        for job_id, job in jobs.items():
+            if job_id in started:
+                states[job_id] = JobState(JobStatus.TIMEOUT.value)
+            else:
+                states[job_id] = JobState(
+                    JobStatus.DEADLINE.value, ReasonCode.SLOW_STARTUP
+                )
+        return states
+
+    @staticmethod
+    def _pods_by_job(job_ids: list[str]) -> dict[str, list[dict]] | None:
+        """Returns the Jobs' pods by Job name, or None if listing fails."""
+        job_id_set = set(job_ids)
+        try:
+            pods = k8s_client.list_pods(
+                namespace=CHS_NAMESPACE, label_selector=_CHS_SELECTOR
+            )
+        except k8s_client.KubeError as e:
+            logger.debug("Failed to list the pods of Jobs. Error: %s", e)
+            return None
+        pods_by_job = defaultdict(list)
+        for pod in pods:
+            job_name = pod["metadata"].get("labels", {}).get(_JOB_NAME_LABEL)
+            if job_name in job_id_set:
+                pods_by_job[job_name].append(pod)
+        return pods_by_job
 
     def _start_jobs(self, names: list[str]) -> None:
         if not names:
@@ -1987,31 +2355,82 @@ class KubernetesScheduler(BaseScheduler):
         except k8s_client.KubeError as e:
             logger.warning("Failed to start Job '%s'. Error: %s", name, e)
 
-    def get_unschedulable_jobs(self, job_ids: list[str]) -> list[str]:
-        """Returns Jobs that could not schedule all of their pods.
-
-        A Job is returned once a pod has waited for
-        GANG_SCHEDULING_TIMEOUT_SECONDS, or as soon as a pod is waiting and
-        another workload uses one of the Job's nodes.
-        """
+    def get_start_failures(self, job_ids: list[str]) -> dict[str, ReasonCode]:
+        """Returns Jobs that could not schedule or start their pods."""
         if not job_ids:
-            return []
-        job_id_set = set(job_ids)
+            return {}
         try:
             pods = k8s_client.list_pods(
                 namespace=CHS_NAMESPACE,
+                label_selector=_CHS_SELECTOR,
                 field_selector="status.phase=Pending",
             )
         except k8s_client.KubeError as e:
             logger.warning(
-                "Failed to list pending pods to check for unschedulable "
-                "Jobs. Error: %s",
+                "Failed to list pending pods to check for start failures. "
+                "Error: %s",
                 e,
             )
-            return []
+            return {}
+        failures = self._unschedulable_jobs(pods, set(job_ids))
+        failures |= self._startup_failures(
+            pods, {job_id for job_id in job_ids if job_id not in failures}
+        )
+        return failures
 
+    def _startup_failures(
+        self, pods: list[dict], job_id_set: set[str]
+    ) -> dict[str, ReasonCode]:
+        """Returns Jobs with an image pull error or a pod that did not start."""
         now = datetime.datetime.now(datetime.UTC)
-        unschedulable = set()
+        errors: dict[str, str] = {}
+        failures: dict[str, ReasonCode] = {}
+        for pod in pods:
+            job_name = pod["metadata"].get("labels", {}).get(_JOB_NAME_LABEL)
+            if job_name not in job_id_set:
+                continue
+            error = _image_pull_error(pod)
+            if error:
+                errors.setdefault(job_name, error)
+            if (
+                pod.get("spec", {}).get("nodeName")
+                and not _has_started(pod)
+                and _scheduled_seconds(pod, now) >= K8S_JOB_STARTUP_BUDGET_SEC
+            ):
+                if job_name not in failures:
+                    logger.error(
+                        "Job '%s' cannot start: pod %s did not start within "
+                        "%d s.",
+                        job_name,
+                        pod["metadata"].get("name"),
+                        K8S_JOB_STARTUP_BUDGET_SEC,
+                    )
+                failures[job_name] = ReasonCode.SLOW_STARTUP
+
+        monotonic_now = time.monotonic()
+        for job_name in list(self._image_pull_errors_since):
+            if job_name not in errors:
+                del self._image_pull_errors_since[job_name]
+        for job_name, error in errors.items():
+            first_seen = self._image_pull_errors_since.setdefault(
+                job_name, monotonic_now
+            )
+            if monotonic_now - first_seen >= _IMAGE_PULL_ERROR_GRACE_SECONDS:
+                logger.error(
+                    "Job '%s' cannot start: an image could not be downloaded. "
+                    "Error: %s",
+                    job_name,
+                    error,
+                )
+                failures[job_name] = ReasonCode.IMAGE_PULL_FAILED
+        return failures
+
+    def _unschedulable_jobs(
+        self, pods: list[dict], job_id_set: set[str]
+    ) -> dict[str, ReasonCode]:
+        """Returns Jobs whose pods could not be scheduled, with the cause."""
+        now = datetime.datetime.now(datetime.UTC)
+        unschedulable = {}
         waiting = defaultdict(set)
         for pod in pods:
             metadata = pod["metadata"]
@@ -2025,12 +2444,8 @@ class KubernetesScheduler(BaseScheduler):
                 for c in pod.get("status", {}).get("conditions", [])
             ):
                 continue
-            created = datetime.datetime.fromisoformat(
-                metadata["creationTimestamp"].replace("Z", "+00:00")
-            )
-            age_seconds = (now - created).total_seconds()
-            if age_seconds >= GANG_SCHEDULING_TIMEOUT_SECONDS:
-                unschedulable.add(job_name)
+            if _pod_age_seconds(pod, now) >= GANG_SCHEDULING_TIMEOUT_SECONDS:
+                unschedulable[job_name] = ReasonCode.NOT_SCHEDULED
             else:
                 waiting[job_name] |= pod_nodes(pod)
 
@@ -2042,14 +2457,12 @@ class KubernetesScheduler(BaseScheduler):
             busy = sorted(nodes.intersection(taken))
             if busy:
                 logger.warning(
-                    "Job '%s' cannot schedule all of its pods because node %s "
-                    "is now used by another workload (pod %s).",
+                    "Job '%s' cannot schedule all of its pods. %s.",
                     job_name,
-                    ", ".join(busy),
-                    ", ".join(taken[node] for node in busy),
+                    _node_taken_message(busy, taken),
                 )
-                unschedulable.add(job_name)
-        return sorted(unschedulable)
+                unschedulable[job_name] = ReasonCode.NODE_BUSY
+        return unschedulable
 
     @staticmethod
     def _nodes_without_job_pods(
@@ -2061,9 +2474,7 @@ class KubernetesScheduler(BaseScheduler):
         try:
             pods = k8s_client.list_pods(
                 namespace=CHS_NAMESPACE,
-                label_selector=(
-                    f"{_JOB_NAME_LABEL} in ({','.join(sorted(waiting))})"
-                ),
+                label_selector=_WORKER_SELECTOR,
                 field_selector="status.phase!=Succeeded,status.phase!=Failed",
             )
         except k8s_client.KubeError as e:
@@ -2113,12 +2524,16 @@ class KubernetesScheduler(BaseScheduler):
             if not pods:
                 logger.debug("No pods found to fetch logs for Job %s.", job_id)
                 return
+            pods = [pod for pod in pods if _has_started(pod)]
+            if not pods:
+                logger.debug("No container of Job %s ever started.", job_id)
+                return
             logger.debug(
                 "Fetching logs from %d pods: %s",
                 len(pods),
                 [pod["metadata"]["name"] for pod in pods],
             )
-            if len(pods) == 1:
+            if len(pods) == 1 and not is_tpu:
                 self._fetch_pod_log(pods[0], log_path)
                 logger.debug("Logs saved to %s", log_path)
                 return
@@ -2142,7 +2557,9 @@ class KubernetesScheduler(BaseScheduler):
                 wait(futures)
                 raise
             with open(log_path, "wb") as log_file:
-                for temp_path in temp_paths:
+                for pod, temp_path in zip(pods, temp_paths):
+                    node = pod.get("spec", {}).get("nodeName") or "unknown"
+                    log_file.write(f"\nCHS_POD_NODE:{node}\n".encode())
                     with open(temp_path, "rb") as temp_file:
                         shutil.copyfileobj(temp_file, log_file)
             logger.debug("Logs saved to %s", log_path)
@@ -2168,6 +2585,8 @@ class KubernetesScheduler(BaseScheduler):
                     os.remove(temp_path)
                 except OSError:
                     pass
+            if job_id in self._jobs_to_stop:
+                self.cancel_jobs([job_id])
 
     def extract_job_id(self, experiment_dir: str) -> str:
         """Extracts the job ID (Job name) from the experiment directory."""
@@ -2183,6 +2602,17 @@ class KubernetesScheduler(BaseScheduler):
             d: _find_job(objects, d) for d, objects in objects_by_dir.items()
         }
         jobs = list(job_by_dir.values())
+        duplicates = [
+            name
+            for name, count in Counter(
+                job["metadata"]["name"] for job in jobs
+            ).items()
+            if count > 1
+        ]
+        if duplicates:
+            raise ChsSchedulerException(
+                f"Experiments share the Job names {format_names(duplicates)}"
+            )
         for job in jobs:
             job["spec"]["suspend"] = True
         try:
@@ -2366,16 +2796,21 @@ class KubernetesScheduler(BaseScheduler):
         """
         name = slice_manifest.get("metadata", {}).get("name")
         try:
-            _with_retries(
-                lambda: k8s_client.create_custom_object(
-                    plural="slices", body=slice_manifest
-                ),
-                f"Slice '{name}'",
+            k8s_client.create_custom_object(
+                plural="slices", body=slice_manifest
             )
         except k8s_client.KubeError as e:
             if e.status == 409:
-                if self._is_own_slice(name):
+                created_by_this_run = self._is_own_slice(name)
+                if created_by_this_run:
                     return
+                if created_by_this_run is None:
+                    raise ChsSchedulerException(
+                        f"Dynamic slice '{name}' already exists, and CHS "
+                        "could not list the Slices to check whether this run "
+                        "created it. Run `chs cancel` for this run and try "
+                        "again."
+                    ) from e
                 raise ChsSchedulerException(
                     f"Dynamic slice '{name}' already exists; another CHS run "
                     f"may be using {slice_key}. Wait for that run to "
@@ -2385,15 +2820,20 @@ class KubernetesScheduler(BaseScheduler):
                 f"Failed to create dynamic slice '{name}': {e}"
             ) from e
 
-    def _is_own_slice(self, name: str) -> bool:
-        """Returns True if this run already created the named Slice.
+    def _is_own_slice(self, name: str) -> bool | None:
+        """Returns whether this run already created the named Slice.
 
         Creating a Slice is not idempotent: if a retried create's first
         attempt reached the API server but its response was lost, the next
         attempt gets 409 on the Slice this run just created.
+
+        Returns:
+          None if the Slices cannot be listed, so it is unknown.
         """
         own_slices = self._list_slice_names(_run_selector(self._run_id))
-        return name in (own_slices or [])
+        if own_slices is None:
+            return None
+        return name in own_slices
 
     def _dynamic_slice_spec(self, slice_key: str) -> SliceSpec | None:
         """Returns the Slice that the slice key needs, if it is dynamic."""
@@ -2645,7 +3085,7 @@ class KubernetesScheduler(BaseScheduler):
             return targeted
         node_objects = self._resolved_node_resources
         if node_objects is None:
-            node_objects = k8s_client.list_nodes()
+            node_objects = self._list_all_nodes()
         for node in node_objects:
             node_name = node.get("metadata", {}).get("name")
             if node_name not in requested:
@@ -2754,6 +3194,16 @@ class KubernetesScheduler(BaseScheduler):
             )
             logger.debug("Successfully deleted Jobs: %s", ", ".join(job_ids))
         except k8s_client.KubeError as e:
+            if self._only_idle_terminating_pods_left(job_ids):
+                logger.warning(
+                    "The Jobs %s are still being deleted: their pods are "
+                    "terminating but no container is running, e.g. an image "
+                    "pull is still finishing. Kubernetes removes them once it "
+                    "ends. Error: %s",
+                    format_names(job_ids),
+                    e,
+                )
+                return True
             logger.error(
                 "Encountered an error while attempting to "
                 "delete active Jobs. Error: %s",
@@ -2761,6 +3211,15 @@ class KubernetesScheduler(BaseScheduler):
             )
             return False
         return True
+
+    def _only_idle_terminating_pods_left(self, job_ids: list[str]) -> bool:
+        """Returns whether all of the Jobs' pods are being deleted and idle."""
+        pods_by_job = self._pods_by_job(job_ids) or {}
+        pods = [pod for pods in pods_by_job.values() for pod in pods]
+        return bool(pods) and all(
+            pod["metadata"].get("deletionTimestamp") and not _is_running(pod)
+            for pod in pods
+        )
 
     def _delete_worker_service(self, run_id: str) -> bool:
         """Deletes the run's worker Service; returns whether it succeeded."""

@@ -44,6 +44,8 @@ from chs import exceptions as ex
 from chs import resources
 from chs.boh_generator import BOHGenerator
 from chs.html_generator import HtmlReportGenerator
+from chs.pdf_generator import PdfReportGenerator
+from chs.protos import bill_of_health_pb2 as pb
 from chs.utils import file_utils
 from chs.schedulers import get_scheduler
 from chs.schedulers.base import BaseScheduler
@@ -51,7 +53,7 @@ from chs.storage import StorageProviderFactory
 from chs.telemetry import reporting as telemetry_reporting
 from chs.utils import theme
 from chs.utils.app_data import ChsAppData
-from chs.utils.lifecycle import JobStatus
+from chs.utils.lifecycle import JobState, JobStatus, ReasonCode
 from chs.utils.topology import load_topology
 
 logger = logging.getLogger(__name__)
@@ -78,6 +80,7 @@ class RambleManager:
             ..., subprocess.CompletedProcess[str]
         ] = subprocess.run,
         run_id: str | None = None,
+        debug: bool = False,
     ) -> None:
         """Initializes the RambleManager.
 
@@ -87,6 +90,9 @@ class RambleManager:
           run_command: The function to use for running subprocess commands.
             Defaults to `subprocess.run`.
           run_id: The user-facing run ID.
+          debug: Whether to pass `-d` (debug logging) to every Ramble
+            command. It slows Ramble down considerably at scale, so it is
+            only on with `chs -v`; Ramble's errors are reported without it.
 
         Raises:
           click.UsageError: If the Ramble setup script is not found.
@@ -97,8 +103,10 @@ class RambleManager:
         self._workspace_name = workspace_name
         self._run_id = run_id
         self._run_command = run_command
+        self._debug_flag = ["-d"] if debug else []
         self._app_data = ChsAppData()
         self._path = os.path.join(self._base_dir, self._workspace_name)
+        self.boh_pdf_uploaded = False
 
         # Ensure the directory exists for logging and execution
         os.makedirs(self._path, exist_ok=True)
@@ -253,7 +261,7 @@ class RambleManager:
         """Runs a Ramble subcommand in the workspace context.
 
         This is a wrapper around _execute_shell_command that prepends
-        'ramble -d -w self.path' to the command and sets cwd to self.path.
+        'ramble [-d] -w self.path' to the command and sets cwd to self.path.
 
         Args:
           subcommand: The Ramble subcommand to execute (e.g., 'workspace',
@@ -273,7 +281,7 @@ class RambleManager:
         Raises:
           ex.ChsException: If the Ramble command fails.
         """
-        cmd = ["ramble", "-d", "-w", self.path, subcommand] + args
+        cmd = ["ramble", *self._debug_flag, "-w", self.path, subcommand] + args
         exec_cmd = self._prepare_ramble_command(cmd)
 
         merged_env = env.copy() if env else {}
@@ -296,7 +304,16 @@ class RambleManager:
           click.ClickException: If the workspace creation command fails.
         """
         logger.debug("Creating workspace at: %s", self.path)
-        cmd = ["ramble", "-d", "workspace", "create", "-a", "-d", self.path]
+        # The second `-d` is `workspace create`'s directory option.
+        cmd = [
+            "ramble",
+            *self._debug_flag,
+            "workspace",
+            "create",
+            "-a",
+            "-d",
+            self.path,
+        ]
         exec_cmd = self._prepare_ramble_command(cmd)
         self._execute_shell_command(
             exec_cmd,
@@ -336,6 +353,7 @@ class RambleManager:
         tests: list[str] | None,
         machine_type: str,
         deadline: int | None = None,
+        experimental: bool = False,
     ) -> None:
         """Configures the Ramble workspace for the CHS run.
 
@@ -344,6 +362,7 @@ class RambleManager:
           tests: An optional list of names of specific tests to run.
           machine_type: The machine type.
           deadline: Suite-level deadline in seconds.
+          experimental: Whether alpha and beta features are enabled.
         """
         self._scheduler = scheduler
 
@@ -362,7 +381,11 @@ class RambleManager:
             deadline=deadline,
             run_id=self.run_id,
             images_dir=self._app_data.get_images_dir(),
+            experimental=experimental,
         )
+        run_entry = self._app_data.get_run(self._workspace_name)
+        if self._should_generate_pdf(run_entry, machine_type=machine_type):
+            scheduler.write_hardware_inventory(self.path)
 
     def setup_workspace(self) -> None:
         """Sets up the Ramble workspace by running 'ramble workspace setup'.
@@ -412,8 +435,7 @@ class RambleManager:
         run_entry["submission_complete"] = True
         self._app_data.update_run(self._workspace_name, run_entry)
         logger.debug(
-            "All Jobs submitted successfully. "
-            "submission_complete set to True."
+            "All Jobs submitted successfully. submission_complete set to True."
         )
 
         return list(job_to_dir.keys())
@@ -737,7 +759,7 @@ class RambleManager:
                             task_id, description=get_jobs_desc()
                         )
                     try:
-                        statuses = scheduler.poll_jobs(
+                        states = scheduler.poll_jobs(
                             [j for j in job_order if j in active_jobs]
                         )
                     except ex.ChsSchedulerException as e:
@@ -761,15 +783,20 @@ class RambleManager:
                             len(active_jobs),
                             e,
                         )
-                        statuses = dict.fromkeys(
-                            active_jobs, JobStatus.DEADLINE.value
+                        states = dict.fromkeys(
+                            active_jobs,
+                            JobState(
+                                JobStatus.DEADLINE.value,
+                                ReasonCode.STATUS_UNAVAILABLE,
+                            ),
                         )
                         pending_log_fetches.difference_update(active_jobs)
                     else:
                         last_successful_poll = time.time()
 
-                    jobs_to_cancel = []
-                    for job_id, status in statuses.items():
+                    jobs_to_cancel: dict[str, ReasonCode] = {}
+                    for job_id, state in states.items():
+                        status = state.status
                         if JobStatus.is_terminal(status):
                             # Job finished
                             pending_start_times.pop(job_id, None)
@@ -777,7 +804,7 @@ class RambleManager:
                                 log_path = job_log_map.get(job_id)
                                 if log_path:
                                     logger.debug(
-                                        "Fetching log for " "completed job: %s",
+                                        "Fetching log for completed job: %s",
                                         job_id,
                                     )
                                     future = executor.submit(
@@ -809,7 +836,9 @@ class RambleManager:
                                     job_id,
                                     QUEUE_TIMEOUT_SECONDS,
                                 )
-                                jobs_to_cancel.append(job_id)
+                                jobs_to_cancel[job_id] = (
+                                    ReasonCode.NOT_SCHEDULED
+                                )
                         else:
                             pending_start_times.pop(job_id, None)
 
@@ -818,29 +847,34 @@ class RambleManager:
                         for job_id in active_jobs
                         if job_id not in jobs_to_cancel
                     ]
-                    for job_id in scheduler.get_unschedulable_jobs(
+                    start_failures = scheduler.get_start_failures(
                         remaining_jobs
-                    ):
-                        logger.error(
-                            "Job '%s' could not schedule all of its pods in "
-                            "time. It will be cancelled so that no partial "
-                            "set of its pods keeps running.",
-                            job_id,
-                        )
-                        jobs_to_cancel.append(job_id)
+                    )
+                    for job_id, reason in start_failures.items():
+                        if reason in (
+                            ReasonCode.NOT_SCHEDULED,
+                            ReasonCode.NODE_BUSY,
+                        ):
+                            logger.error(
+                                "Job '%s' could not schedule all of its pods "
+                                "in time. It will be cancelled so that no "
+                                "partial set of its pods keeps running.",
+                                job_id,
+                            )
+                    jobs_to_cancel |= start_failures
 
                     if jobs_to_cancel:
-                        scheduler.cancel_jobs(jobs_to_cancel)
-                        for canceled_job in jobs_to_cancel:
-                            statuses[canceled_job] = JobStatus.DEADLINE.value
+                        scheduler.cancel_jobs(list(jobs_to_cancel))
+                        for canceled_job, reason in jobs_to_cancel.items():
+                            states[canceled_job] = JobState(
+                                JobStatus.DEADLINE.value, reason
+                            )
                             if canceled_job in active_jobs:
                                 active_jobs.remove(canceled_job)
                             pending_start_times.pop(canceled_job, None)
 
                     try:
-                        app_data.update_run_status(
-                            self._workspace_name, statuses
-                        )
+                        app_data.update_run_status(self._workspace_name, states)
                     except Exception as e:
                         logger.warning(
                             "Failed to update the CHS run status in the "
@@ -1164,6 +1198,31 @@ class RambleManager:
         boh = boh_generator.generate()
         logger.debug("Bill of Health generated successfully.")
 
+        run_machine_type = (
+            boh.system_info.metadata.fields.get("machine_type").string_value
+            if "machine_type" in boh.system_info.metadata.fields
+            else ""
+        )
+        pdf_enabled = self._should_generate_pdf(
+            run_entry, machine_type=run_machine_type
+        )
+        pdf_gen = None
+        if pdf_enabled:
+            resolved_machine = run_machine_type or (
+                run_entry.get("machine_type", "")
+                if isinstance(run_entry, dict)
+                else ""
+            )
+            try:
+                pdf_gen = PdfReportGenerator.from_workspace(str(workspace_dir))
+                pdf_gen.populate_entities(boh, machine_type=resolved_machine)
+            except Exception as e:
+                logger.warning(
+                    "Failed to add CHS hardware IDs to Bill of Health "
+                    "JSON. Error: %s",
+                    e,
+                )
+
         boh_path = workspace_dir / "bill_of_health.json"
         with file_utils.atomic_open(boh_path, "w") as f:
             f.write(MessageToJson(boh, preserving_proto_field_name=True))
@@ -1182,10 +1241,55 @@ class RambleManager:
                 e,
             )
 
+        if pdf_enabled:
+            self._save_pdf_report(boh, workspace_dir, pdf_gen=pdf_gen)
+
         return str(workspace_dir)
 
+    def _should_generate_pdf(
+        self, run_entry: dict[str, Any] | None, machine_type: str = ""
+    ) -> bool:
+        """Returns whether TPU PDF Bill of Health generation applies."""
+        resolved = resources.normalize_machine_type(
+            machine_type
+            or (
+                run_entry.get("machine_type", "")
+                if isinstance(run_entry, dict)
+                else ""
+            )
+        )
+        return resources.is_tpu(resolved)
+
+    def _save_pdf_report(
+        self,
+        boh: pb.BillOfHealth,
+        workspace_dir: pathlib.Path,
+        pdf_gen: PdfReportGenerator | None = None,
+    ) -> None:
+        """Renders the Bill of Health as a PDF next to its JSON; never raises.
+
+        A PDF left by an earlier generation is removed first, so a failed
+        render never leaves a stale report behind to be uploaded or exported.
+        """
+        pdf_path = workspace_dir / "bill_of_health.pdf"
+        try:
+            pdf_path.unlink(missing_ok=True)
+            generator = pdf_gen or PdfReportGenerator.from_workspace(
+                workspace_dir
+            )
+            generator.save_pdf(boh, str(pdf_path))
+            logger.debug("PDF Bill of Health generated successfully.")
+        except Exception as e:
+            logger.warning(
+                "Failed to generate the PDF Bill of Health. Error: %s", e
+            )
+            logger.debug("PDF Bill of Health failure details", exc_info=True)
+
     def _upload_boh(self, provider) -> tuple[str | None, str | None, bool]:
-        """Uploads the Bill of Health JSON and HTML files.
+        """Uploads the Bill of Health JSON, HTML and (if generated) PDF files.
+
+        The PDF is uploaded only after the JSON and HTML uploads succeed, so
+        the reported locations never mix remote and local copies.
 
         Returns:
             A tuple of (json_destination, html_destination, success).
@@ -1226,10 +1330,35 @@ class RambleManager:
                 upload_success = False
                 boh_html_dest = None
 
+        self.boh_pdf_uploaded = upload_success and self._upload_boh_pdf(
+            provider
+        )
+
         if upload_success:
             logger.debug("Bill of Health uploaded successfully.")
 
         return boh_json_dest, boh_html_dest, upload_success
+
+    def _upload_boh_pdf(self, provider) -> bool:
+        """Uploads the PDF Bill of Health if present; returns success.
+
+        Failure only warns and never affects the outcome of the core Bill of
+        Health upload.
+        """
+        pdf_path = os.path.join(self.path, "bill_of_health.pdf")
+        if not os.path.exists(pdf_path):
+            return False
+        try:
+            provider.upload_file(pdf_path, self.boh_pdf_destination)
+            return True
+        except Exception as e:
+            logger.warning("Failed to archive the PDF Bill of Health: %s", e)
+            return False
+
+    @property
+    def boh_pdf_destination(self) -> str:
+        """Storage path the PDF Bill of Health is archived to, if generated."""
+        return f"bills_of_health/{self._workspace_name}.pdf"
 
     def _get_archive_dir(self) -> str:
         """Returns the local workspace archive directory."""
@@ -1352,8 +1481,9 @@ class RambleManager:
 
         Each test log is copied as ``<experiment>.log`` where ``<experiment>``
         is the experiment directory name without its ``chs-<run_id>-`` prefix.
-        ``bill_of_health.html``, ``bill_of_health.json``, ``debug.txt``, and
-        ``internal.log`` are copied as-is when present.
+        ``bill_of_health.html``, ``bill_of_health.json``,
+        ``bill_of_health.pdf``, ``debug.txt``, and ``internal.log`` are copied
+        as-is when present.
 
         Args:
           target_dir: Directory to copy the logs into. Created if missing.
@@ -1396,6 +1526,7 @@ class RambleManager:
         for name in (
             "bill_of_health.html",
             "bill_of_health.json",
+            "bill_of_health.pdf",
             "debug.txt",
             "internal.log",
         ):

@@ -24,6 +24,7 @@ from typing import Any
 
 import yaml
 
+from chs import resources, tpu_runtime_versions
 from chs.exceptions import (
     ChsCancellationException,
     ChsSchedulerException,
@@ -35,6 +36,7 @@ from chs.schedulers.standalone.job_spec import load_job_spec
 from chs.schedulers.standalone.native_backend import NativeBackend
 from chs.schedulers.standalone.runner import Backend, SequentialRunner
 from chs.testkit import config as chs_config
+from chs.utils.lifecycle import JobState
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +119,21 @@ class StandaloneScheduler(BaseScheduler):
 
     def get_topology(self) -> dict[str, dict[str, list[str]]]:
         return {}
+
+    def get_cluster_metadata(
+        self, nodes: list[str], machine_type: str
+    ) -> dict[str, str]:
+        """Returns the JAX and libtpu versions of a TPU VM.
+
+        TPU tests run as native processes on the interpreter running CHS, so
+        these are the versions installed with CHS.
+        """
+        if not resources.is_tpu(resources.normalize_machine_type(machine_type)):
+            return {}
+        versions = tpu_runtime_versions.installed()
+        if versions is None:
+            return {}
+        return {"jax_version": versions.jax, "libtpu_version": versions.libtpu}
 
     def _lock_host(self) -> bool:
         """Takes the host-wide lock for this process; False if it is held."""
@@ -242,6 +259,7 @@ class StandaloneScheduler(BaseScheduler):
         deadline: int | None = None,
         run_id: str | None = None,
         images_dir: str | None = None,
+        experimental: bool = False,
     ) -> None:
         """Writes the Ramble config and readies the test backend."""
         self._run_id = run_id
@@ -275,6 +293,7 @@ class StandaloneScheduler(BaseScheduler):
         variables["machine_type"] = machine_type
         variables["tests"] = tests or []
         variables["chs_run_id"] = run_id
+        variables["chs_experimental"] = "true" if experimental else "false"
         if deadline is not None:
             variables["deadline"] = deadline
         self._write_topology_json(workspace_config_dir)
@@ -303,10 +322,10 @@ class StandaloneScheduler(BaseScheduler):
     def extract_job_id(self, experiment_dir: str) -> str:
         return load_job_spec(experiment_dir).job_name
 
-    def poll_jobs(self, job_ids: list[str]) -> dict[str, str]:
-        """Finishes and starts jobs, then returns their statuses."""
+    def poll_jobs(self, job_ids: list[str]) -> dict[str, JobState]:
+        """Finishes and starts jobs, then returns their states."""
         self._require_runner().poll()
-        return self.get_job_statuses(job_ids)
+        return super().poll_jobs(job_ids)
 
     def get_job_statuses(self, job_ids: list[str]) -> dict[str, str]:
         return self._require_runner().statuses(job_ids)

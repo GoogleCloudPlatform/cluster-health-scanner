@@ -16,7 +16,9 @@
 
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -67,6 +69,8 @@ _POD_LABELS = {**_WORKER_LABELS, "team": "infra"}
 
 _JOB_VARS_INPUTS = {
     "job_name": "chs-run1-nccl-tests-all-gather",
+    "timeout": "3600",
+    "job_template": "job_mpi.yaml.tpl",
     "command": "mpirun -n 16 all_gather_perf",
     "experiment_run_dir": "/workspace/experiments/nccl/all-gather/exp1",
     "container_image": "image:latest",
@@ -97,6 +101,17 @@ def _workflow_manager(var_map: dict[str, str]) -> KubernetesJob:
         var_map.get(name, "")
     )
     return wm
+
+
+_FAIL_JOB_ON_ERROR = {
+    "action": "FailJob",
+    "onExitCodes": {"operator": "NotIn", "values": [0]},
+}
+_STANDARD_FAILURE_SPEC = {"backoffLimitPerIndex": 0}
+_MPI_FAILURE_SPEC = {
+    "backoffLimit": 0,
+    "podFailurePolicy": {"rules": [_FAIL_JOB_ON_ERROR]},
+}
 
 
 class KubernetesJobTest(unittest.TestCase):
@@ -146,6 +161,7 @@ class KubernetesJobTest(unittest.TestCase):
             "custom_resources_yaml": "",
             "pod_resource_claims_yaml": "",
             "suspend_job": "false",
+            "timeout": "60",
         }
         wm.app_inst.expander.expand_var_name.side_effect = (
             lambda k: var_map.get(k, "")
@@ -222,6 +238,39 @@ class KubernetesJobTest(unittest.TestCase):
             second["ssh_private_key_indented"],
         )
 
+    def test_single_node_experiments_of_a_test_get_distinct_names(self):
+        """Names differ per experiment and are stable for the same one.
+
+        All experiments of a single-node test share job_name; only their run
+        directory, which holds the node name, tells them apart.
+        """
+        var_map = dict(_JOB_VARS_INPUTS)
+        names = []
+        for node in ("node-0", "node-1", "node-2", "node-0"):
+            var_map["experiment_run_dir"] = (
+                f"/workspace/experiments/nccl/all-gather/exp-{node}"
+            )
+            names.append(
+                _workflow_manager(var_map)._job_vars()["sanitized_job_name"]
+            )
+
+        self.assertEqual(len(set(names[:3])), 3)
+        self.assertEqual(names[0], names[3])
+        self.assertTrue(names[0].startswith("chs-run1-nccl-tests-all-gather-"))
+
+    def test_job_names_fit_kubernetes_limits(self):
+        """Job names and the names derived from them stay valid at 63."""
+        var_map = {
+            **_JOB_VARS_INPUTS,
+            "job_name": "chs-" + "a" * 37 + "-_-" + "b" * 40,
+        }
+        name = _workflow_manager(var_map)._job_vars()["sanitized_job_name"]
+
+        self.assertEqual(len(name), 51)
+        for derived in (f"{name}-ssh", f"{name}-cdc", f"{name}-999"):
+            self.assertLessEqual(len(derived), 63)
+            self.assertRegex(derived, r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+
     def test_returned_job_vars_do_not_alias_the_cache(self):
         """Mutating returned variables does not leak into later templates."""
         wm = _workflow_manager(dict(_JOB_VARS_INPUTS))
@@ -231,13 +280,29 @@ class KubernetesJobTest(unittest.TestCase):
 
         self.assertEqual(wm._job_vars()["sanitized_job_name"], job_name)
 
+    def test_only_the_mpi_template_generates_ssh_keys(self):
+        """Keys are generated for the MPI template's Secret, not otherwise."""
+        standard_vars, standard_docs = self._render(
+            "job_standard.yaml.tpl", dict(_JOB_VARS_INPUTS)
+        )
+        self.generate_ssh_keys.assert_not_called()
+        self.assertEqual(standard_vars["ssh_private_key_indented"], "")
+        self.assertEqual(standard_vars["ssh_public_key_indented"], "")
+        self.assertEqual([d["kind"] for d in standard_docs], ["Job"])
+
+        mpi_vars, _ = self._render("job_mpi.yaml.tpl", dict(_JOB_VARS_INPUTS))
+        self.generate_ssh_keys.assert_called_once()
+        self.assertEqual(
+            mpi_vars["ssh_private_key_indented"], "    private-key"
+        )
+
     def _render(self, template_name, var_map, **extra_vars):
         """Renders a kubernetes-job template like Ramble does."""
-        wm = _workflow_manager(var_map)
+        wm = _workflow_manager({**var_map, "job_template": template_name})
         template_vars = {
             "kubernetes_namespace": "chs",
             "n_nodes": var_map.get("n_nodes", "2"),
-            "timeout": "3600",
+            "timeout": var_map["timeout"],
             "ssh_port": "222",
             "processes_per_node": "8",
             "worker_service_name": _WORKER_SERVICE_NAME,
@@ -255,7 +320,7 @@ class KubernetesJobTest(unittest.TestCase):
         )
         return template_vars, [d for d in yaml.safe_load_all(rendered) if d]
 
-    def _assert_job_spec(self, job, job_name, n_nodes):
+    def _assert_job_spec(self, job, job_name, n_nodes, failure_spec):
         self.assertEqual(job["apiVersion"], "batch/v1")
         self.assertEqual(job["kind"], "Job")
         self.assertEqual(job["metadata"]["name"], job_name)
@@ -267,21 +332,10 @@ class KubernetesJobTest(unittest.TestCase):
             {
                 "suspend": True,
                 "completionMode": "Indexed",
-                "backoffLimit": 0,
-                "podFailurePolicy": {
-                    "rules": [
-                        {
-                            "action": "FailJob",
-                            "onExitCodes": {
-                                "operator": "NotIn",
-                                "values": [0],
-                            },
-                        }
-                    ]
-                },
+                **failure_spec,
                 "parallelism": n_nodes,
                 "completions": n_nodes,
-                "activeDeadlineSeconds": 3600,
+                "activeDeadlineSeconds": 4260,
                 "ttlSecondsAfterFinished": 86400,
             },
         )
@@ -320,7 +374,9 @@ class KubernetesJobTest(unittest.TestCase):
 
         job_name = template_vars["sanitized_job_name"]
         self.assertEqual(len(docs), 1)
-        pod_spec = self._assert_job_spec(docs[0], job_name, 2)
+        pod_spec = self._assert_job_spec(
+            docs[0], job_name, 2, _STANDARD_FAILURE_SPEC
+        )
         self.assertEqual(
             docs[0]["spec"]["template"]["metadata"]["annotations"],
             {"networking.gke.io/default-interface": "eth0"},
@@ -370,9 +426,117 @@ class KubernetesJobTest(unittest.TestCase):
             ],
         )
         self.assertEqual(container["command"][:2], ["bash", "-c"])
-        self.assertTrue(
-            container["command"][2].endswith("echo one\necho two\n")
+        script = container["command"][2]
+        self.assertIn(
+            "<<'CHS_TEST_COMMAND_EOF'\necho one\necho two\n"
+            "CHS_TEST_COMMAND_EOF\n",
+            script,
         )
+        self.assertIn(
+            "timeout --kill-after=10 3600 bash /tmp/chs_test_command.sh\n",
+            script,
+        )
+        self.assertTrue(script.endswith("exit $CHS_EXIT_CODE\n"))
+
+    def test_standard_template_marks_jobs_chs_stops_on_pod_failure(self):
+        """Pods only fail their index; collective Jobs get the annotation."""
+        stop = {"cluster-health-scanner/stop-on-pod-failure": "true"}
+        cases = {
+            ("", ""): None,
+            ("false", "a: b"): {"a": "b"},
+            ("true", ""): stop,
+            ("true", "a: b"): {"a": "b", **stop},
+        }
+        for (value, annotations), expected in cases.items():
+            with self.subTest(fail_job_on_pod_failure=value, other=annotations):
+                var_map = {
+                    **_JOB_VARS_INPUTS,
+                    "fail_job_on_pod_failure": value,
+                    "job_annotations_yaml": annotations,
+                }
+                _, docs = self._render("job_standard.yaml.tpl", var_map)
+                job = docs[0]
+                self.assertEqual(
+                    {k: job["spec"][k] for k in _STANDARD_FAILURE_SPEC},
+                    _STANDARD_FAILURE_SPEC,
+                )
+                self.assertNotIn("backoffLimit", job["spec"])
+                self.assertNotIn("podFailurePolicy", job["spec"])
+                self.assertEqual(job["metadata"].get("annotations"), expected)
+                self.assertEqual(job["metadata"]["labels"], _JOB_LABELS)
+                self.assertEqual(
+                    job["spec"]["template"]["metadata"]["labels"], _POD_LABELS
+                )
+
+    def test_job_deadline_adds_startup_budget_and_margin(self):
+        """Tests get the startup budget and a margin; no timeout is kept."""
+        var_map = {**_JOB_VARS_INPUTS, "timeout": "240"}
+        self.assertEqual(
+            _workflow_manager(var_map)._job_vars()["job_deadline"], "900"
+        )
+        var_map["timeout"] = "{timeout}"
+        self.assertEqual(
+            _workflow_manager(var_map)._job_vars()["job_deadline"], "{timeout}"
+        )
+
+    def test_template_exit_codes(self):
+        """Only a test that outlives its own timeout exits with 124.
+
+        The MPI launcher runs as a single node. The scripts run on the host,
+        so the fixed paths go to a temporary directory, sshd and ldconfig are
+        skipped, ssh is a stub, and --kill-after is shortened to keep the test
+        fast.
+        """
+        cases = {
+            "exit 0": 0,
+            "exit 3": 3,
+            "sleep 30": 124,
+            "trap '' TERM; while true; do sleep 1; done": 124,
+            "kill -9 $$": 137,
+            "exit 124": 1,
+        }
+        for template in ("job_standard.yaml.tpl", "job_mpi.yaml.tpl"):
+            for command, expected in cases.items():
+                with (
+                    self.subTest(template=template, command=command),
+                    tempfile.TemporaryDirectory() as d,
+                ):
+                    var_map = {
+                        **_JOB_VARS_INPUTS,
+                        "command": command,
+                        "timeout": "2",
+                        "n_nodes": "1",
+                        "experiment_run_dir": d,
+                    }
+                    _, docs = self._render(template, var_map)
+                    pod_spec = docs[-1]["spec"]["template"]["spec"]
+                    (container,) = pod_spec["containers"]
+                    shell, flag, script = container["command"]
+                    for fixed, local in (
+                        ("/tmp/chs_test_command.sh", f"{d}/test.sh"),
+                        ("/tmp/hostfile", f"{d}/hostfile"),
+                        ("/sbin/sshd", "true"),
+                        ("/sbin/ldconfig", "true"),
+                        ("--kill-after=10", "--kill-after=1"),
+                    ):
+                        script = script.replace(fixed, local)
+                    os.mkdir(f"{d}/bin")
+                    with open(f"{d}/bin/ssh", "w") as ssh:
+                        ssh.write("#!/bin/sh\nexit 0\n")
+                    os.chmod(f"{d}/bin/ssh", 0o755)
+                    env = {
+                        **os.environ,
+                        "HOME": d,
+                        "PATH": f"{d}/bin:{os.environ['PATH']}",
+                        "JOB_COMPLETION_INDEX": "0",
+                    }
+                    result = subprocess.run(
+                        [shell, flag, script],
+                        capture_output=True,
+                        env=env,
+                        timeout=60,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_mpi_template_renders_secret_and_one_indexed_job(self):
         """Golden structure of the MPI template."""
@@ -390,7 +554,9 @@ class KubernetesJobTest(unittest.TestCase):
         self.assertEqual([d["kind"] for d in docs], ["Secret", "Job"])
         self.assertEqual(docs[0]["metadata"]["name"], f"{job_name}-ssh")
         self.assertEqual(docs[0]["metadata"]["labels"], _JOB_LABELS)
-        pod_spec = self._assert_job_spec(docs[1], job_name, 3)
+        pod_spec = self._assert_job_spec(
+            docs[1], job_name, 3, _MPI_FAILURE_SPEC
+        )
         self.assertEqual(
             [c["name"] for c in pod_spec["initContainers"]], ["tcpxo-daemon"]
         )
@@ -428,7 +594,17 @@ class KubernetesJobTest(unittest.TestCase):
         self.assertNotIn("DNS_DEADLINE", discovery)
         self.assertIn("$(seq 0 $(( 3 - 1 )))", script)
         self.assertNotIn("POD_NAME", script)
-        self.assertIn("\n  mpirun -n 16 \\\n    all_gather_perf\n", script)
+        self.assertIn(
+            "<<'CHS_TEST_COMMAND_EOF'\nmpirun -n 16 \\\n  all_gather_perf\n"
+            "CHS_TEST_COMMAND_EOF\n",
+            script,
+        )
+        launch = script[script.index("STARTING MPI") :]
+        self.assertIn(
+            "timeout --kill-after=10 3600 bash /tmp/chs_test_command.sh\n",
+            launch,
+        )
+        self.assertIn("DNS_DEADLINE=$(( $(date +%s) + 4260 ))", script)
 
     def test_custom_resources_get_run_labels(self):
         """Custom resources keep their labels and get the run's labels."""
