@@ -294,12 +294,13 @@ def main():
         all_results.append((node_name, axis_name, final_bandwidth, axis_valid))
 
     logging.info("=== SUMMARY OF LOCAL HOST ICI BANDWIDTH ===")
+    sdc_detected = not all(is_valid for *_, is_valid in all_results)
     for host, axis, bw, is_valid in all_results:
         if not is_valid:
             logging.error(
                 f"Host: {host} | Axis: {axis.upper()} | FAILED: SDC (Bit flips) Detected"
             )
-        else:
+        elif not sdc_detected:
             logging.info(f"Host: {host} | Axis: {axis.upper()} | {bw:.2f} GB/s")
     logging.info("Waiting for all hosts to finish before exiting...")
     multihost_utils.sync_global_devices("end_of_script")
