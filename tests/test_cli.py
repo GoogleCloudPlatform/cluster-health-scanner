@@ -848,6 +848,96 @@ class TestCli(unittest.TestCase):
             )
 
     @mock.patch("chs.cli._analyze_action")
+    def test_run_command_infra_ids_tpu_and_gpu(self, mock_analyze_action):
+        """Test --only-infra-id on TPU vs GPU."""
+        self.mock_app_data.get_workspaces_dir.return_value = "/mocked/ws"
+        self.mock_app_data.get_latest_run_id.return_value = None
+        self.mock_rm_instance.execute_experiments.return_value = ["job1"]
+
+        self.mock_load_suite.return_value = {
+            "tests": [{"name": "tpu-info"}, {"name": "nvidia-smi"}]
+        }
+
+        with (
+            mock.patch("chs.cli.detect_scheduler", return_value="kubernetes"),
+            mock.patch(
+                "chs.utils.tests.get_all_supported_machine_types",
+                return_value=["tpu7x-standard-4t", "a3-megagpu-8g"],
+            ),
+            mock.patch(
+                "chs.utils.tests.get_tests_map",
+                return_value=_TestsMap(
+                    data={
+                        "kubernetes": {
+                            "tpu7x-standard-4t": ["tpu-info"],
+                            "a3-megagpu-8g": ["nvidia-smi"],
+                        }
+                    }
+                ),
+            ),
+        ):
+            # 1. TPU Run ID omits cluster name and records infra_ids.
+            self.mock_scheduler.name = "kubernetes"
+            self.mock_scheduler.detect_nodes_hardware.return_value = [
+                "tpu7x-standard-4t"
+            ]
+            res = self.runner.invoke(
+                cli.cli,
+                ["run", "--suite", "lite", "--only-infra-id", "--auto-approve"],
+                standalone_mode=False,
+            )
+            self.assertEqual(res.exit_code, 0, f"{res.output}\n{res.exception}")
+            _, run_details = self.mock_app_data.update_run.call_args[0]
+            self.assertEqual(run_details["run_id"], "lite-mockhash")
+            self.assertTrue(run_details["infra_ids"])
+
+            # 2. Explicit --run-id is kept even with --only-infra-id on TPU.
+            self.mock_app_data.update_run.reset_mock()
+            res = self.runner.invoke(
+                cli.cli,
+                [
+                    "run",
+                    "--suite",
+                    "lite",
+                    "--run-id",
+                    "custom-exp",
+                    "--only-infra-id",
+                    "--auto-approve",
+                ],
+                standalone_mode=False,
+            )
+            self.assertEqual(res.exit_code, 0, f"{res.output}\n{res.exception}")
+            _, run_details = self.mock_app_data.update_run.call_args[0]
+            self.assertEqual(run_details["run_id"], "custom-exp-mockhash")
+            self.assertTrue(run_details["infra_ids"])
+
+            # 3. GPU behavior stays unchanged even with --only-infra-id.
+            self.mock_app_data.update_run.reset_mock()
+            self.mock_scheduler.detect_nodes_hardware.return_value = [
+                "a3-megagpu-8g"
+            ]
+            with self.assertLogs("chs.cli", level="WARNING") as logs:
+                res = self.runner.invoke(
+                    cli.cli,
+                    [
+                        "run",
+                        "--suite",
+                        "lite",
+                        "--only-infra-id",
+                        "--auto-approve",
+                    ],
+                    standalone_mode=False,
+                )
+            self.assertEqual(res.exit_code, 0, f"{res.output}\n{res.exception}")
+            self.assertTrue(
+                any("TPU runs only" in msg for msg in logs.output),
+                logs.output,
+            )
+            _, run_details = self.mock_app_data.update_run.call_args[0]
+            self.assertEqual(run_details["run_id"], "mockcluster-lite-mockhash")
+            self.assertNotIn("infra_ids", run_details)
+
+    @mock.patch("chs.cli._analyze_action")
     def test_run_command_raises_validation_error_when_initial_tier_tests_empty(
         self, mock_analyze_action
     ):

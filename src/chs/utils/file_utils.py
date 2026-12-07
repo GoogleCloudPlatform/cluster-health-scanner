@@ -125,21 +125,27 @@ def load_json(
     *,
     is_valid: Callable[[Any], bool] | None = None,
     warn: bool = False,
+    strict: bool = False,
 ) -> _JsonContainer:
     """Reads a JSON object or array, tolerating absent or malformed files.
 
     Args:
         path: File to read.
         expected_type: `dict` or `list`; anything else in the file yields an
-            empty one.
+            empty one (or raises `ValueError` when `strict` is true).
         is_valid: Optional filter applied to each list entry, or to each
-            (key, value) item of a dict; rejected entries are dropped.
+            (key, value) item of a dict; rejected entries are dropped (or
+            raise `ValueError` when `strict` is true).
         warn: Log a warning (instead of debug) when the file exists but
             cannot be used.
+        strict: Re-raise read, decode, and validation errors instead of
+            returning an empty container. Missing files still return an
+            empty container.
 
     Returns:
         The parsed container, or an empty `expected_type()` when the file is
-        missing, unreadable, not JSON, or of another type.
+        missing (or, when `strict` is false, unreadable, not JSON, or of
+        another type).
     """
     if not os.path.isfile(path):
         return expected_type()
@@ -148,13 +154,21 @@ def load_json(
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError) as e:
+        if strict:
+            raise
         log("Ignoring unreadable JSON file %s: %s", path, e)
         return expected_type()
     if not isinstance(data, expected_type):
+        if strict:
+            raise ValueError(
+                f"{path}: expected a JSON {expected_type.__name__}"
+            )
         log("Ignoring %s: expected a JSON %s", path, expected_type.__name__)
         return expected_type()
     if is_valid is None:
         return data
-    if isinstance(data, dict):
-        return dict(item for item in data.items() if is_valid(item))
-    return [entry for entry in data if is_valid(entry)]
+    entries = data.items() if isinstance(data, dict) else data
+    kept = [entry for entry in entries if is_valid(entry)]
+    if strict and len(kept) != len(data):
+        raise ValueError(f"{path}: contains invalid entry")
+    return dict(kept) if isinstance(data, dict) else kept

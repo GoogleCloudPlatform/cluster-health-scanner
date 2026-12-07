@@ -1834,6 +1834,16 @@ def list_machine_types(ctx: click.Context, tpu: bool, gpu: bool) -> bool:
         "\n\n "
     ),
 )
+@click.option(
+    "--only-infra-id",
+    is_flag=True,
+    help=(
+        "Only include CHS Infrastructure IDs (instead of orchestrator or VM "
+        "IDs) in TPU Bill of Health outputs. Currently applies to TPU runs "
+        "only."
+        "\n\n "
+    ),
+)
 @click.pass_obj
 @_handle_termination_signals(_interrupt_run)
 def run(
@@ -1850,6 +1860,7 @@ def run(
     storage_path: str | None = None,
     scheduler: str | None = None,
     experimental: bool = False,
+    only_infra_id: bool = False,
 ) -> RunExecutionResult:
     """Run tests or a suite on the specified cluster hardware.
 
@@ -2198,6 +2209,15 @@ def run(
             f"No valid tests can be scheduled on this cluster{skipped}."
         )
 
+    is_tpu = resources.is_tpu(resources.normalize_machine_type(machine_type))
+    infra_ids_active = bool(only_infra_id and is_tpu)
+    if only_infra_id and not is_tpu:
+        logger.warning(
+            "--only-infra-id currently applies to TPU runs only and will be "
+            "ignored for machine type '%s'.",
+            machine_type or "unknown",
+        )
+
     cluster_name = utils.get_sanitized_cluster_name(scheduler_obj)
     full_cluster_name = scheduler_obj.get_cluster_name()
 
@@ -2279,7 +2299,7 @@ def run(
 
     short_hash = utils.generate_random_suffix()
     if not run_id:
-        run_id = f"{cluster_name}-{suite}"
+        run_id = suite if infra_ids_active else f"{cluster_name}-{suite}"
     run_id = f"{run_id}-{short_hash}"
 
     timestamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d-%H%M%S")
@@ -2340,6 +2360,8 @@ def run(
     )
     if cluster_metadata:
         run_entry["cluster_metadata"] = cluster_metadata
+    if infra_ids_active:
+        run_entry["infra_ids"] = True
     app_data.update_run(workspace_name, run_entry)
 
     if is_tiered:

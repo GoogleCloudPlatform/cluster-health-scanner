@@ -23,10 +23,10 @@ aggregate_boh_summary. The builder arranges them into physical group sections
 
 import collections
 
+from chs.core import hardware_ids as hardware_ids_lib
 from chs.core import report_data
 from chs.core.plugin_manager import PluginManager
 from chs.core.summary_aggregator import aggregate_boh_summary
-from chs.pdf_generator import hardware_ids as hardware_ids_lib
 from chs.pdf_generator import labels as labels_lib
 from chs.pdf_generator import metrics
 from chs.pdf_generator import model
@@ -175,15 +175,28 @@ def build_report(
     hardware_ids: dict[str, list[str]],
     tpu_slices: list[dict],
     host_metadata: dict[str, dict[str, str]] | None = None,
+    *,
+    infra_ids: bool = False,
 ) -> model.Report:
     """Builds the report; fails closed (like HTML) without a report_id."""
-    return _Builder(boh, hardware_ids, tpu_slices, host_metadata).build()
+    return _Builder(
+        boh, hardware_ids, tpu_slices, host_metadata, infra_ids=infra_ids
+    ).build()
 
 
 class _Builder:
-    def __init__(self, boh, hardware_ids, tpu_slices, host_metadata=None):
+    def __init__(
+        self,
+        boh,
+        hardware_ids,
+        tpu_slices,
+        host_metadata=None,
+        *,
+        infra_ids: bool = False,
+    ):
         self._boh = boh
         self._host_meta = host_metadata or {}
+        self._infra_ids = infra_ids
         self._pm = PluginManager()
         self._summary = aggregate_boh_summary(boh, plugin_manager=self._pm)
         if self._summary is None:
@@ -436,9 +449,13 @@ class _Builder:
                 result_ids=result_ids,
             ),
             events=self._events(title, labels),
-            pool_label=self._pool_col_label,
-            host_label=self._host_col_label,
-            pool_summary=self._pool_summary(nodes) if scope else "",
+            pool_label="" if self._infra_ids else self._pool_col_label,
+            host_label="" if self._infra_ids else self._host_col_label,
+            pool_summary=(
+                ""
+                if (self._infra_ids or not scope)
+                else self._pool_summary(nodes)
+            ),
         )
 
     def _host_row(
@@ -459,14 +476,17 @@ class _Builder:
             )
             for key, _, metric in col_specs
         ]
+        hardware_id = node if self._infra_ids else self._ids.host_id(node)
         return model.Row(
             labels[node],
             node,
-            self._ids.host_id(node),
+            hardware_id,
             status,
             cells,
-            pool=self._pool_of(node),
-            instance_id=self._instance_ids.get(node, ""),
+            pool="" if self._infra_ids else self._pool_of(node),
+            instance_id=(
+                "" if self._infra_ids else self._instance_ids.get(node, "")
+            ),
         )
 
     def _events(

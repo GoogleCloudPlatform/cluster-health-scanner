@@ -51,13 +51,33 @@ class PdfReportGenerator:
         hardware_ids: dict[str, list[str]] | None = None,
         tpu_slices: list[dict] | None = None,
         host_metadata: dict[str, dict[str, str]] | None = None,
+        *,
+        infra_ids: bool = False,
     ):
         self._hardware_ids = hardware_ids or {}
         self._tpu_slices = tpu_slices or []
         self._host_metadata = host_metadata or {}
+        self._infra_ids = infra_ids
+
+    @property
+    def hardware_ids(self) -> dict[str, list[str]]:
+        """TPU chip IDs per host."""
+        return self._hardware_ids
+
+    @property
+    def tpu_slices(self) -> list[dict]:
+        """Multi-host TPU slices."""
+        return self._tpu_slices
+
+    @property
+    def host_metadata(self) -> dict[str, dict[str, str]]:
+        """Host metadata entries."""
+        return self._host_metadata
 
     @classmethod
-    def from_workspace(cls, workspace_dir: str) -> "PdfReportGenerator":
+    def from_workspace(
+        cls, workspace_dir: str, *, strict: bool = False
+    ) -> "PdfReportGenerator":
         """Reads the hardware inventory files the scheduler wrote."""
         return cls(
             load_json(
@@ -65,18 +85,21 @@ class PdfReportGenerator:
                 dict,
                 is_valid=_is_hardware_ids_entry,
                 warn=True,
+                strict=strict,
             ),
             load_json(
                 os.path.join(workspace_dir, TPU_SLICES_FILENAME),
                 list,
                 is_valid=_is_tpu_slice,
                 warn=True,
+                strict=strict,
             ),
             load_json(
                 os.path.join(workspace_dir, HOST_METADATA_FILENAME),
                 dict,
                 is_valid=_is_host_metadata_entry,
                 warn=True,
+                strict=strict,
             ),
         )
 
@@ -103,6 +126,7 @@ class PdfReportGenerator:
                 self._hardware_ids,
                 self._tpu_slices,
                 self._host_metadata,
+                infra_ids=self._infra_ids,
             ),
             path,
         )

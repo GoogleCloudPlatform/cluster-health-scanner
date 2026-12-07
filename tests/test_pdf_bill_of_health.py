@@ -33,7 +33,7 @@ from chs.pdf_generator import (
     pdfwriter,
     report,
 )
-from chs.pdf_generator.hardware_ids import (
+from chs.core.hardware_ids import (
     BLOCK_SCOPE,
     NO_IDS,
     SUBBLOCK_SCOPE,

@@ -43,6 +43,7 @@ from rich.console import Console
 from chs import exceptions as ex
 from chs import resources
 from chs.boh_generator import BOHGenerator
+from chs.core import infra_ids
 from chs.html_generator import HtmlReportGenerator
 from chs.pdf_generator import PdfReportGenerator
 from chs.protos import bill_of_health_pb2 as pb
@@ -1206,17 +1207,40 @@ class RambleManager:
         pdf_enabled = self._should_generate_pdf(
             run_entry, machine_type=run_machine_type
         )
+        resolved_machine = run_machine_type or (
+            run_entry.get("machine_type", "")
+            if isinstance(run_entry, dict)
+            else ""
+        )
+        infra_ids_only = bool(
+            isinstance(run_entry, dict) and run_entry.get("infra_ids")
+        ) and not resources.is_gpu(
+            resources.normalize_machine_type(resolved_machine)
+        )
         pdf_gen = None
-        if pdf_enabled:
-            resolved_machine = run_machine_type or (
-                run_entry.get("machine_type", "")
-                if isinstance(run_entry, dict)
-                else ""
-            )
+        if pdf_enabled or infra_ids_only:
             try:
-                pdf_gen = PdfReportGenerator.from_workspace(str(workspace_dir))
+                pdf_gen = PdfReportGenerator.from_workspace(
+                    str(workspace_dir), strict=infra_ids_only
+                )
                 pdf_gen.populate_entities(boh, machine_type=resolved_machine)
+                if infra_ids_only:
+                    if not pdf_gen.hardware_ids:
+                        logger.warning(
+                            "No TPU hardware IDs found while --only-infra-id "
+                            "is active; host IDs will be reported as "
+                            "Unavailable."
+                        )
+                    pdf_gen = self._redact_for_infra_ids(boh, pdf_gen)
             except Exception as e:
+                if infra_ids_only:
+                    for filename in (
+                        "bill_of_health.json",
+                        "bill_of_health.html",
+                        "bill_of_health.pdf",
+                    ):
+                        (workspace_dir / filename).unlink(missing_ok=True)
+                    raise
                 logger.warning(
                     "Failed to add CHS hardware IDs to Bill of Health "
                     "JSON. Error: %s",
@@ -1227,11 +1251,15 @@ class RambleManager:
         with file_utils.atomic_open(boh_path, "w") as f:
             f.write(MessageToJson(boh, preserving_proto_field_name=True))
 
+        html_path = workspace_dir / "bill_of_health.html"
         try:
+            if infra_ids_only:
+                html_path.unlink(missing_ok=True)
             html_gen = HtmlReportGenerator(
-                topology=load_topology(workspace_dir)
+                topology=(
+                    None if infra_ids_only else load_topology(workspace_dir)
+                )
             )
-            html_path = workspace_dir / "bill_of_health.html"
             html_gen.save_html(boh, str(html_path))
             logger.debug("Interactive health report generated successfully.")
         except Exception as e:
@@ -1243,8 +1271,33 @@ class RambleManager:
 
         if pdf_enabled:
             self._save_pdf_report(boh, workspace_dir, pdf_gen=pdf_gen)
+        elif infra_ids_only:
+            (workspace_dir / "bill_of_health.pdf").unlink(missing_ok=True)
 
         return str(workspace_dir)
+
+    @staticmethod
+    def _redact_for_infra_ids(
+        boh: pb.BillOfHealth,
+        pdf_gen: PdfReportGenerator,
+    ) -> PdfReportGenerator:
+        """Rewrites `boh` and PDF inputs to only include Infrastructure IDs."""
+        extra_nodes = infra_ids.collect_boh_nodes(boh) | set(
+            pdf_gen.host_metadata
+        )
+        for s in pdf_gen.tpu_slices:
+            extra_nodes.update(s["nodes"])
+        host_id_map = infra_ids.build_host_id_map(
+            pdf_gen.hardware_ids, extra_nodes
+        )
+        infra_ids.redact_boh(boh, host_id_map)
+        remapped = infra_ids.remap_pdf_inputs(
+            pdf_gen.hardware_ids,
+            pdf_gen.tpu_slices,
+            pdf_gen.host_metadata,
+            host_id_map,
+        )
+        return PdfReportGenerator(*remapped, infra_ids=True)
 
     def _should_generate_pdf(
         self, run_entry: dict[str, Any] | None, machine_type: str = ""

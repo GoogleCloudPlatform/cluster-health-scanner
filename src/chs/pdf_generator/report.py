@@ -397,11 +397,12 @@ def _single_line_width(
 
 
 def _host_table(section: model.Section) -> Table:
+    show_host = bool(section.host_label)
     show_pool = bool(section.pool_label) and any(r.pool for r in section.hosts)
     show_instance = any(r.instance_id for r in section.hosts)
-    columns = [
-        Column(section.host_label, 1.8, "bold"),
-    ]
+    columns = []
+    if show_host:
+        columns.append(Column(section.host_label, 1.8, "bold"))
     if show_pool:
         columns.append(Column(section.pool_label, 1.1))
     if show_instance:
@@ -426,7 +427,7 @@ def _host_table(section: model.Section) -> Table:
     ]
     rows = []
     for r in section.hosts:
-        row = [r.name]
+        row = [r.name] if show_host else []
         if show_pool:
             row.append(r.pool or "—")
         if show_instance:
