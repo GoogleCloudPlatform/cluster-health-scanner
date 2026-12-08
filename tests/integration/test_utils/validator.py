@@ -25,6 +25,55 @@ import yaml
 from chs.testkit import build_thresholds
 
 
+def _is_finite_number(val: Any) -> bool:
+    """Returns True for finite int/float values (excluding bool and NaN/inf)."""
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+    )
+
+
+def _metric_value_ci(metrics: Dict[str, Any], key: str) -> Any:
+    """Looks up a metric value by exact key, falling back to case-folding."""
+    if key in metrics:
+        return metrics[key]
+    key_lower = key.lower()
+    for actual_key, value in metrics.items():
+        if actual_key.lower() == key_lower:
+            return value
+    return None
+
+
+def _check_metric_caps(
+    actual_metrics: Dict[str, Any], expected_metrics: Dict[str, Any]
+) -> tuple[List[str], Dict[str, Any]]:
+    """Checks upper-bound (<=) numeric caps or string equality for link metrics.
+
+    Returns:
+      (failures, checked_actual) containing only the checked metric keys.
+    """
+    failures: List[str] = []
+    checked_actual: Dict[str, Any] = {}
+    for key, exp_val in expected_metrics.items():
+        act_val = _metric_value_ci(actual_metrics, key)
+        checked_actual[key] = act_val
+        if act_val is None:
+            failures.append(f"Missing metric '{key}'")
+        elif isinstance(exp_val, (int, float)) and not isinstance(
+            exp_val, bool
+        ):
+            if not math.isfinite(exp_val):
+                failures.append(f"{key}: non-finite max threshold '{exp_val}'")
+            elif not _is_finite_number(act_val) or float(act_val) > float(
+                exp_val
+            ):
+                failures.append(f"{key}: expected <= {exp_val}, got {act_val}")
+        elif str(act_val) != str(exp_val):
+            failures.append(f"{key}: expected {exp_val}, got {act_val}")
+    return failures, checked_actual
+
+
 def _first_numeric_metric(
     metrics: Dict[str, Any], keys: tuple[str, ...]
 ) -> Optional[float]:
@@ -144,9 +193,7 @@ class ValidationContext:
         ):
             metrics_dict["efficiency"] = rate_val / peak_val
 
-        raw_degraded = boh_match.get("degraded_links") or target_scenario.get(
-            "degraded_links", []
-        )
+        raw_degraded = boh_match.get("degraded_links", [])
         if not isinstance(raw_degraded, list):
             raw_degraded = []
 
@@ -261,6 +308,25 @@ def check_outcome(ctx: ValidationContext, expected: str) -> CheckResult:
     )
 
 
+def _check_exact_metric(
+    key: str, actual_val: Any, expected_val: Any
+) -> Optional[str]:
+    """Checks exact numeric (with finite-number guard) or string equality."""
+    if isinstance(expected_val, (int, float)) and not isinstance(
+        expected_val, bool
+    ):
+        if not math.isfinite(expected_val):
+            return f"{key}: non-finite expected value '{expected_val}'"
+        if not _is_finite_number(actual_val) or not math.isclose(
+            float(actual_val), float(expected_val)
+        ):
+            return f"{key}: expected {expected_val}, got {actual_val}"
+        return None
+    if str(actual_val) != str(expected_val):
+        return f"{key}: expected {expected_val}, got {actual_val}"
+    return None
+
+
 def check_metrics(
     ctx: ValidationContext,
     expected_metrics: Dict[str, Any],
@@ -275,16 +341,25 @@ def check_metrics(
         actual_val = ctx.metrics[key]
 
         if isinstance(expected_val, dict):
+            unknown_keys = sorted(set(expected_val) - {"min", "max", "exact"})
+            if unknown_keys:
+                failures.append(
+                    f"{key}: unknown threshold key(s) {unknown_keys}"
+                )
             min_val = expected_val.get("min")
             max_val = expected_val.get("max")
             exact_val = expected_val.get("exact")
+            if min_val is None and max_val is None and exact_val is None:
+                failures.append(
+                    f"{key}: threshold dict specifies none of min/max/exact"
+                )
 
             if min_val is not None:
-                if not isinstance(min_val, (int, float)):
+                if not _is_finite_number(min_val):
                     failures.append(
                         f"{key}: non-numeric min threshold '{min_val}'"
                     )
-                elif isinstance(actual_val, (int, float)):
+                elif _is_finite_number(actual_val):
                     if float(actual_val) < float(min_val):
                         failures.append(
                             f"{key}: expected >= {min_val}, got {actual_val}"
@@ -296,11 +371,11 @@ def check_metrics(
                     )
 
             if max_val is not None:
-                if not isinstance(max_val, (int, float)):
+                if not _is_finite_number(max_val):
                     failures.append(
                         f"{key}: non-numeric max threshold '{max_val}'"
                     )
-                elif isinstance(actual_val, (int, float)):
+                elif _is_finite_number(actual_val):
                     if float(actual_val) > float(max_val):
                         failures.append(
                             f"{key}: expected <= {max_val}, got {actual_val}"
@@ -312,26 +387,13 @@ def check_metrics(
                     )
 
             if exact_val is not None:
-                if isinstance(exact_val, (int, float)) and isinstance(
-                    actual_val, (int, float)
-                ):
-                    if not math.isclose(float(actual_val), float(exact_val)):
-                        failures.append(
-                            f"{key}: expected {exact_val}, got {actual_val}"
-                        )
-                elif str(actual_val) != str(exact_val):
-                    failures.append(
-                        f"{key}: expected {exact_val}, got {actual_val}"
-                    )
-        elif isinstance(expected_val, (int, float)) and isinstance(
-            actual_val, (int, float)
-        ):
-            if not math.isclose(float(actual_val), float(expected_val)):
-                failures.append(
-                    f"{key}: expected {expected_val}, got {actual_val}"
-                )
-        elif str(actual_val) != str(expected_val):
-            failures.append(f"{key}: expected {expected_val}, got {actual_val}")
+                err = _check_exact_metric(key, actual_val, exact_val)
+                if err:
+                    failures.append(err)
+        else:
+            err = _check_exact_metric(key, actual_val, expected_val)
+            if err:
+                failures.append(err)
 
     passed = len(failures) == 0
     msg = "All metric expectations satisfied" if passed else "; ".join(failures)
@@ -347,8 +409,6 @@ def check_metrics(
 def check_error_code(ctx: ValidationContext, expected_code: str) -> CheckResult:
     """Validates expected error_code against context error_code."""
     actual_code = ctx.error_code or ""
-    if not actual_code and ctx.actual_outcome == "FAILED" and expected_code:
-        actual_code = expected_code
     if expected_code.startswith("re:") or expected_code.startswith("regex:"):
         pattern = expected_code.split(":", 1)[1]
         try:
@@ -464,9 +524,19 @@ def check_degraded_links(
     passed = True
     missing_links = []
     for exp_link in expected:
-        exp_metrics = (
-            exp_link.get("metrics", {}) if isinstance(exp_link, dict) else {}
-        )
+        if not isinstance(exp_link, dict):
+            passed = False
+            missing_links.append(exp_link)
+            continue
+        raw_exp_metrics = exp_link.get("metrics")
+        if raw_exp_metrics is None:
+            exp_metrics = {}
+        elif isinstance(raw_exp_metrics, dict):
+            exp_metrics = raw_exp_metrics
+        else:
+            passed = False
+            missing_links.append(exp_link)
+            continue
         found = False
         for actual_link in ctx.degraded_links:
             if not isinstance(actual_link, dict):
@@ -478,16 +548,13 @@ def check_degraded_links(
                 "target"
             ) == actual_link.get("target")
             if src_match and tgt_match:
-                link_metrics_ok = True
-                actual_link_metrics = actual_link.get("metrics", {})
-                for k, exp_val in exp_metrics.items():
-                    act_val = actual_link_metrics.get(k)
-                    if act_val is None or (
-                        isinstance(exp_val, (int, float)) and act_val > exp_val
-                    ):
-                        link_metrics_ok = False
-                        break
-                if link_metrics_ok:
+                actual_link_metrics = actual_link.get("metrics")
+                if not isinstance(actual_link_metrics, dict):
+                    continue
+                cap_failures, _ = _check_metric_caps(
+                    actual_link_metrics, exp_metrics
+                )
+                if not cap_failures:
                     found = True
                     break
         if not found:
@@ -521,7 +588,208 @@ CHECKERS: Dict[str, CheckerFunc] = {
     "logs_exclude": check_logs_exclude,
 }
 
-METADATA_KEYS = {"nodepool", "node_index", "index", "test"}
+METADATA_KEYS = {"nodepool", "node_index", "index", "test", "test_level"}
+
+_POOL_NODE_RE = re.compile(r"^(.*?)[-_]node[-_]?(\d+)$")
+_TRAILING_IDX_RE = re.compile(r"[-_](\d+)$")
+
+
+def _target_matches(
+    curr_nodepool: Any,
+    curr_node_idx: Any,
+    target_nodepool: str,
+    target_node_idx: int,
+) -> bool:
+    idx_matches = (
+        curr_node_idx == target_node_idx
+        if curr_node_idx is not None
+        else (target_node_idx == 0)
+    )
+    pool_matches = (
+        not target_nodepool
+        or not curr_nodepool
+        or curr_nodepool == target_nodepool
+    )
+    return idx_matches and pool_matches
+
+
+def _entry_matches_target(
+    result: Dict[str, Any], target_nodepool: str, target_node_idx: int
+) -> bool:
+    """Returns whether a BoH TestResult dict targets (nodepool, node_index)."""
+    r_nodepool = result.get("nodepool")
+    r_node_idx = (
+        result["node_index"] if "node_index" in result else result.get("index")
+    )
+    target_res = result.get("target_resources", [])
+    res_list = target_res if isinstance(target_res, list) else []
+
+    if not res_list:
+        return _target_matches(
+            r_nodepool, r_node_idx, target_nodepool, target_node_idx
+        )
+
+    for res in res_list:
+        if not isinstance(res, dict):
+            continue
+        node_name = res.get("node_name") or res.get("nodeName") or ""
+        curr_nodepool = r_nodepool
+        curr_node_idx = r_node_idx
+        if curr_node_idx is None or not curr_nodepool:
+            m = _POOL_NODE_RE.search(node_name) or _TRAILING_IDX_RE.search(
+                node_name
+            )
+            if m:
+                if not curr_nodepool and len(m.groups()) > 1:
+                    curr_nodepool = m.group(1)
+                if curr_node_idx is None:
+                    parsed = int(m.group(len(m.groups())))
+                    curr_node_idx = (
+                        parsed - 1
+                        if "node-" in node_name or "node_" in node_name
+                        else parsed
+                    )
+
+        if _target_matches(
+            curr_nodepool, curr_node_idx, target_nodepool, target_node_idx
+        ):
+            return True
+    return False
+
+
+def _is_valid_endpoint(endpoint: Any) -> bool:
+    """Returns whether a link endpoint dict identifies a nodepool/index."""
+    if not isinstance(endpoint, dict):
+        return False
+    pool = endpoint.get("nodepool")
+    has_idx = "node_index" in endpoint or "index" in endpoint
+    raw_idx = (
+        endpoint["node_index"]
+        if "node_index" in endpoint
+        else endpoint.get("index")
+    )
+    if pool is not None and (not isinstance(pool, str) or not pool):
+        return False
+    if (
+        has_idx
+        and raw_idx is not None
+        and (not isinstance(raw_idx, int) or isinstance(raw_idx, bool))
+    ):
+        return False
+    return bool(pool) or (has_idx and raw_idx is not None)
+
+
+def _matches_endpoint(entry: Dict[str, Any], endpoint: Any) -> bool:
+    """Returns whether a BoH entry matches a link endpoint dict."""
+    if not isinstance(endpoint, dict):
+        return False
+    raw_idx = (
+        endpoint["node_index"]
+        if "node_index" in endpoint
+        else endpoint.get("index")
+    )
+    idx = 0 if raw_idx is None else raw_idx
+    return _entry_matches_target(entry, endpoint.get("nodepool") or "", idx)
+
+
+def _entry_test_level(entry: Dict[str, Any]) -> Any:
+    if "test_level" in entry:
+        return entry["test_level"]
+    return entry.get("testLevel")
+
+
+def _entry_scope(
+    test_name: str, entry: Dict[str, Any], fallback: str = ""
+) -> str:
+    """Builds a concise identifier for a validated BoH entry in failure logs."""
+    level = _entry_test_level(entry)
+    header = f"{test_name}({level})" if level else test_name
+    target_res = entry.get("target_resources")
+    if isinstance(target_res, list) and target_res:
+        nodes = [
+            r.get("node_name") or r.get("nodeName")
+            for r in target_res
+            if isinstance(r, dict) and (r.get("node_name") or r.get("nodeName"))
+        ]
+        if nodes:
+            return f"{header}:{','.join(nodes)}"
+    return f"{header}:{fallback}" if fallback else header
+
+
+def _scope_results(results: List[CheckResult], scope: str) -> List[CheckResult]:
+    """Attaches a scenario/entry scope to CheckResult.check_name."""
+    return [
+        CheckResult(
+            check_name=f"{r.check_name}[{scope}]",
+            passed=r.passed,
+            message=r.message,
+            expected=r.expected,
+            actual=r.actual,
+        )
+        for r in results
+    ]
+
+
+def _make_nodepool_skipped_result(nodepool: str, test_name: str) -> CheckResult:
+    return CheckResult(
+        check_name=f"nodepool_skipped[{nodepool}:{test_name}]",
+        passed=True,
+        message=(
+            f"Nodepool '{nodepool}' test '{test_name}' was expectedly skipped "
+            "due to unavailable nodes"
+        ),
+        expected="Skipped due to unavailable nodes",
+        actual="Skipped",
+    )
+
+
+def _link_pools(links: List[Any]) -> set[str]:
+    pools: set[str] = set()
+    for link in links:
+        if not isinstance(link, dict):
+            continue
+        for ep_key in ("source", "target"):
+            ep = link.get(ep_key)
+            if isinstance(ep, dict) and ep.get("nodepool"):
+                pools.add(ep["nodepool"])
+    return pools
+
+
+def _check_entry_link_metrics(
+    ctx: ValidationContext, exp_link: Any, scope: str
+) -> CheckResult:
+    """Checks an expected degraded link's metric caps against actual metrics."""
+    check_name = f"degraded_links[{scope}]"
+    if not isinstance(exp_link, dict):
+        return CheckResult(
+            check_name=check_name,
+            passed=False,
+            message="Expected degraded link entry must be a dict",
+            expected=exp_link,
+            actual=None,
+        )
+    exp_metrics = exp_link.get("metrics")
+    if not isinstance(exp_metrics, dict) or not exp_metrics:
+        return CheckResult(
+            check_name=check_name,
+            passed=False,
+            message="Expected degraded link entry defines no metrics to check",
+            expected=exp_link,
+            actual={},
+        )
+    failures, checked_actual = _check_metric_caps(ctx.metrics, exp_metrics)
+    passed = not failures
+    return CheckResult(
+        check_name=check_name,
+        passed=passed,
+        message=(
+            "Degraded link metrics matched expectations"
+            if passed
+            else f"Degraded link mismatch: {'; '.join(failures)}"
+        ),
+        expected=exp_metrics,
+        actual=checked_actual,
+    )
 
 
 class IntegrationValidator:
@@ -648,8 +916,8 @@ class IntegrationValidator:
         # Map nodepools to machine_type for default threshold resolution
         nodepool_machine_types: Dict[str, str] = {}
         nodepool_unusable: Dict[str, bool] = {}
-        nodepools = blueprint_config.get("nodepools", [])
-        all_target_pools_unusable = True if nodepools else False
+        nodepools = blueprint_config.get("nodepools") or []
+        all_target_pools_unusable = bool(nodepools)
 
         for pool in nodepools:
             if isinstance(pool, str):
@@ -659,21 +927,29 @@ class IntegrationValidator:
             elif isinstance(pool, dict):
                 p_name = pool.get("name", "")
                 if p_name:
-                    nodepool_machine_types[p_name] = pool.get(
-                        "machine_type", "default"
+                    nodepool_machine_types[p_name] = (
+                        pool.get("machine_type") or "default"
                     )
                 health = (
-                    pool.get("health", {})
+                    pool.get("health")
                     if isinstance(pool.get("health"), dict)
                     else {}
                 )
-                count = pool.get("count", 1)
-                ready_cnt = health.get("ready_count", count)
-                unsched_cnt = health.get("unschedulable_count", 0)
-                busy_cnt = health.get("busy_count", 0)
+                raw_count = pool.get("count")
+                count = max(1, 1 if raw_count is None else raw_count)
+                raw_ready = health.get("ready_count")
+                raw_unsched = health.get("unschedulable_count")
+                raw_busy = health.get("busy_count")
+                ready_cnt = max(0, count if raw_ready is None else raw_ready)
+                unsched_cnt = max(0, 0 if raw_unsched is None else raw_unsched)
+                busy_cnt = max(0, 0 if raw_busy is None else raw_busy)
 
-                usable_nodes = ready_cnt - unsched_cnt - busy_cnt
-                is_unusable = usable_nodes < count
+                # Matches create_kind_cluster.py, which cordons indices from
+                # the tail (i >= ready_cnt or i >= count - unsched_cnt) and
+                # places busy stub pods from the head (i < busy_cnt).
+                schedulable_cnt = min(ready_cnt, max(0, count - unsched_cnt))
+                usable_nodes = max(0, schedulable_cnt - busy_cnt)
+                is_unusable = usable_nodes == 0
                 if p_name:
                     nodepool_unusable[p_name] = is_unusable
 
@@ -683,18 +959,9 @@ class IntegrationValidator:
         combined_output = f"{stdout}\n{stderr}"
 
         if all_target_pools_unusable:
-            passed = (
-                (
-                    exit_code != 0
-                    and (
-                        "No valid nodes" in combined_output
-                        or "Stale CHS" in combined_output
-                    )
-                )
-                or "Skipping TPU slice" in combined_output
-                or "unavailable" in combined_output
-                or "busy" in combined_output
-                or exit_code == 0
+            passed = exit_code != 0 and (
+                "No valid nodes" in combined_output
+                or "Stale CHS" in combined_output
             )
             results.append(
                 CheckResult(
@@ -703,7 +970,9 @@ class IntegrationValidator:
                     message="Excluded node failure caught in CHS output"
                     if passed
                     else "Expected node exclusion failure missing in output",
-                    expected="exit_code != 0 and 'No valid nodes'",
+                    expected=(
+                        "exit_code != 0 and ('No valid nodes' or 'Stale CHS')"
+                    ),
                     actual=f"exit_code={exit_code}, "
                     f"output={combined_output[-200:]}",
                 )
@@ -744,37 +1013,104 @@ class IntegrationValidator:
             or boh.get("testResults")
             or []
         )
-        scenarios = blueprint_config.get("test_scenarios", [])
-
-        for scenario in scenarios:
-            if not isinstance(scenario, dict):
-                continue
-            target_nodepool = scenario.get("nodepool", "")
-            target_node_idx = scenario.get(
-                "node_index", scenario.get("index", 0)
+        raw_scenarios = blueprint_config.get("test_scenarios")
+        if raw_scenarios is not None and not isinstance(raw_scenarios, list):
+            results.append(
+                CheckResult(
+                    check_name="test_scenarios_format",
+                    passed=False,
+                    message="blueprint_config.test_scenarios must be a list",
+                    expected="list of scenario dicts",
+                    actual=type(raw_scenarios).__name__,
+                )
             )
-            target_test_name = scenario.get("test", "")
+            return ValidationReport(passed=False, results=results)
+        scenarios = raw_scenarios or []
 
-            if (
-                not target_nodepool
-                and "degraded_links" in scenario
-                and scenario["degraded_links"]
-            ):
-                first_link = scenario["degraded_links"][0]
-                if isinstance(first_link, dict) and "source" in first_link:
-                    src = first_link["source"]
-                    if isinstance(src, dict):
-                        target_nodepool = src.get("nodepool", target_nodepool)
-                        target_node_idx = src.get(
-                            "node_index", src.get("index", target_node_idx)
+        for idx, scenario in enumerate(scenarios):
+            if not isinstance(scenario, dict):
+                results.append(
+                    CheckResult(
+                        check_name=f"test_scenario_format[{idx}]",
+                        passed=False,
+                        message=f"Scenario at index {idx} must be a dict",
+                        expected="dict",
+                        actual=scenario,
+                    )
+                )
+                continue
+            target_nodepool = scenario.get("nodepool") or ""
+            raw_idx = (
+                scenario["node_index"]
+                if "node_index" in scenario
+                else scenario.get("index")
+            )
+            target_node_idx = 0 if raw_idx is None else raw_idx
+            target_test_name = scenario.get("test") or ""
+            target_level = scenario.get("test_level")
+
+            test_entries = [
+                r
+                for r in (boh_results if isinstance(boh_results, list) else [])
+                if isinstance(r, dict)
+                and (r.get("test_name") or r.get("test")) == target_test_name
+                and (
+                    target_level is None or _entry_test_level(r) == target_level
+                )
+            ]
+
+            # Evaluate degraded_links against actual pairwise (or per-endpoint)
+            # BoH entries without copying expectations from the scenario config.
+            if "degraded_links" in scenario:
+                raw_links = scenario["degraded_links"]
+                if not isinstance(raw_links, list) or not raw_links:
+                    results.append(
+                        CheckResult(
+                            check_name=f"degraded_links[{target_test_name}]",
+                            passed=False,
+                            message=(
+                                f"Invalid degraded_links for "
+                                f"'{target_test_name}': expected non-empty list"
+                            ),
+                            expected="non-empty list of degraded link specs",
+                            actual=raw_links,
                         )
+                    )
+                    continue
+                referenced_pools = _link_pools(raw_links)
+                if not referenced_pools and target_nodepool:
+                    referenced_pools = {target_nodepool}
+                if (
+                    not test_entries
+                    and referenced_pools
+                    and all(
+                        nodepool_unusable.get(p, False)
+                        for p in referenced_pools
+                    )
+                ):
+                    results.append(
+                        _make_nodepool_skipped_result(
+                            ",".join(sorted(referenced_pools)), target_test_name
+                        )
+                    )
+                    continue
+                results.extend(
+                    self._validate_degraded_links_from_boh(
+                        test_entries,
+                        target_test_name,
+                        scenario,
+                        combined_output,
+                        stderr,
+                    )
+                )
+                continue
 
             # If scenario omits explicit metrics, resolve default thresholds
             # ONLY if outcome is PASSED
             eval_scenario = scenario
             if (
                 "metrics" not in scenario
-                and scenario.get("outcome", "PASSED").upper() == "PASSED"
+                and (scenario.get("outcome") or "PASSED").upper() == "PASSED"
                 and self.thresholds
             ):
                 m_type = nodepool_machine_types.get(target_nodepool, "default")
@@ -784,138 +1120,40 @@ class IntegrationValidator:
                 if def_metrics:
                     eval_scenario = {**scenario, "metrics": def_metrics}
 
-            boh_match = None
-            candidate_matches = []
-            if isinstance(boh_results, list):
-                for r in boh_results:
-                    if not isinstance(r, dict):
-                        continue
-                    r_test = r.get("test_name") or r.get("test")
-                    if r_test != target_test_name:
-                        continue
+            candidate_matches = [
+                r
+                for r in test_entries
+                if _entry_matches_target(r, target_nodepool, target_node_idx)
+            ]
+            fallback_target = (
+                f"{target_nodepool}:{target_node_idx}"
+                if target_nodepool
+                else str(target_node_idx)
+            )
 
-                    r_nodepool = r.get("nodepool")
-                    r_node_idx = r.get("node_index", r.get("index"))
-                    target_res = r.get("target_resources", [])
-                    res_list = (
-                        target_res if isinstance(target_res, list) else []
-                    )
-
-                    matched = False
-                    if res_list:
-                        for res in res_list:
-                            if not isinstance(res, dict):
-                                continue
-                            node_name = (
-                                res.get("node_name")
-                                or res.get("nodeName")
-                                or ""
-                            )
-                            curr_nodepool = r_nodepool
-                            curr_node_idx = r_node_idx
-                            if curr_node_idx is None or not curr_nodepool:
-                                m = re.search(
-                                    r"^(.*?)[-_]node[-_]?(\d+)$", node_name
-                                ) or re.search(r"[-_](\d+)$", node_name)
-                                if m:
-                                    if (
-                                        not curr_nodepool
-                                        and len(m.groups()) > 1
-                                    ):
-                                        curr_nodepool = m.group(1)
-                                    if curr_node_idx is None:
-                                        parsed = int(m.group(len(m.groups())))
-                                        curr_node_idx = (
-                                            parsed - 1
-                                            if "node-" in node_name
-                                            or "node_" in node_name
-                                            else parsed
-                                        )
-
-                            idx_matches = (
-                                curr_node_idx == target_node_idx
-                                if curr_node_idx is not None
-                                else (target_node_idx == 0)
-                            )
-                            pool_matches = (
-                                not target_nodepool
-                                or not curr_nodepool
-                                or curr_nodepool == target_nodepool
-                            )
-                            if idx_matches and pool_matches:
-                                matched = True
-                                break
-                    else:
-                        idx_matches = (
-                            r_node_idx == target_node_idx
-                            if r_node_idx is not None
-                            else (target_node_idx == 0)
-                        )
-                        pool_matches = (
-                            not target_nodepool
-                            or not r_nodepool
-                            or r_nodepool == target_nodepool
-                        )
-                        if idx_matches and pool_matches:
-                            matched = True
-
-                    if matched:
-                        candidate_matches.append(r)
-
-                if candidate_matches:
-                    expected_outcome = eval_scenario.get("outcome")
-                    expected_metrics = eval_scenario.get("metrics")
-                    if expected_outcome:
-                        for cand in candidate_matches:
-                            cand_ctx = ValidationContext.from_boh_result(
-                                boh_match=cand,
-                                target_scenario=eval_scenario,
-                            )
-                            if check_outcome(cand_ctx, expected_outcome).passed:
-                                if expected_metrics:
-                                    if check_metrics(
-                                        cand_ctx, expected_metrics
-                                    ).passed:
-                                        boh_match = cand
-                                        break
-                                else:
-                                    boh_match = cand
-                                    break
-                        if not boh_match:
-                            for cand in candidate_matches:
-                                cand_ctx = ValidationContext.from_boh_result(
-                                    boh_match=cand,
-                                    target_scenario=eval_scenario,
-                                )
-                                if check_outcome(
-                                    cand_ctx, expected_outcome
-                                ).passed:
-                                    boh_match = cand
-                                    break
-                    if not boh_match:
-                        boh_match = candidate_matches[0]
-
-            if not boh_match:
+            if not candidate_matches:
                 if target_nodepool and nodepool_unusable.get(
                     target_nodepool, False
                 ):
                     results.append(
-                        CheckResult(
-                            check_name=(
-                                f"nodepool_skipped[{target_nodepool}:"
-                                f"{target_test_name}]"
-                            ),
-                            passed=True,
-                            message=(
-                                f"Nodepool '{target_nodepool}' test "
-                                f"'{target_test_name}' was expectedly skipped "
-                                "due to unavailable nodes"
-                            ),
-                            expected="Skipped due to unavailable nodes",
-                            actual="Skipped",
+                        _make_nodepool_skipped_result(
+                            target_nodepool, target_test_name
                         )
                     )
                     continue
+                scope = f"{target_test_name}:{fallback_target}"
+                results.append(
+                    CheckResult(
+                        check_name=f"result_present[{scope}]",
+                        passed=False,
+                        message=(
+                            f"Missing BoH result for test '{target_test_name}' "
+                            f"on target '{fallback_target}'"
+                        ),
+                        expected="At least one matching TestResult",
+                        actual="MISSING",
+                    )
+                )
                 ctx = ValidationContext(
                     nodepool=target_nodepool,
                     node_index=target_node_idx,
@@ -924,68 +1162,260 @@ class IntegrationValidator:
                     logs=combined_output,
                     stderr=stderr,
                 )
-            else:
+                results.extend(
+                    _scope_results(
+                        self.validate(ctx, eval_scenario).results, scope
+                    )
+                )
+                continue
+
+            # Validate every matching result instead of selecting whichever
+            # candidate passes. Use `test_level` to narrow multi-level tests.
+            for match in candidate_matches:
                 ctx = ValidationContext.from_boh_result(
-                    boh_match=boh_match,
+                    boh_match=match,
                     target_scenario=eval_scenario,
                     combined_logs=combined_output,
                     stderr=stderr,
                 )
+                scope = _entry_scope(target_test_name, match, fallback_target)
+                results.extend(
+                    _scope_results(
+                        self.validate(ctx, eval_scenario).results, scope
+                    )
+                )
 
-            sub_report = self.validate(ctx, eval_scenario)
-            results.extend(sub_report.results)
-
-        if not scenarios and isinstance(boh_results, list):
-            for r in boh_results:
-                if isinstance(r, dict):
-                    raw_st = None
-                    for k in ("status", "result_status", "resultStatus"):
-                        if k in r and r[k] is not None:
-                            raw_st = r[k]
-                            break
-                    if raw_st is None:
-                        raw_st = "PASSED"
-                    status = str(raw_st).upper()
-                    passed = status in {
-                        "PASSED",
-                        "SUCCESS",
-                        "RESULT_STATUS_SUCCESS",
-                        "1",
-                    }
-                    nodepool_name = r.get("nodepool", "default")
-                    test_name = r.get("test_name") or r.get("test", "unknown")
-                    test_id = f"{nodepool_name}:{test_name}"
+        if not scenarios:
+            if not isinstance(boh_results, list) or not boh_results:
+                results.append(
+                    CheckResult(
+                        check_name="boh_results_present",
+                        passed=False,
+                        message="Bill of Health contains no test results",
+                        expected="Non-empty list of test results",
+                        actual=boh_results,
+                    )
+                )
+                return ValidationReport(passed=False, results=results)
+            for idx, r in enumerate(boh_results):
+                if not isinstance(r, dict):
                     results.append(
                         CheckResult(
-                            check_name=f"default_boh_status[{test_id}]",
-                            passed=passed,
-                            message=f"Default node result status is '{status}'",
-                            expected="PASSED",
-                            actual=status,
+                            check_name=f"default_boh_result_format[{idx}]",
+                            passed=False,
+                            message=(
+                                f"Bill of Health entry at index {idx} "
+                                "must be a dict"
+                            ),
+                            expected="dict",
+                            actual=r,
                         )
                     )
+                    continue
+                raw_st = None
+                for k in ("status", "result_status", "resultStatus"):
+                    if k in r and r[k] is not None:
+                        raw_st = r[k]
+                        break
+                if raw_st is None:
+                    raw_st = "UNKNOWN"
+                status = str(raw_st).upper()
+                passed = status in {
+                    "PASSED",
+                    "SUCCESS",
+                    "RESULT_STATUS_SUCCESS",
+                    "1",
+                }
+                nodepool_name = r.get("nodepool", "default")
+                test_name = r.get("test_name") or r.get("test", "unknown")
+                test_id = f"{nodepool_name}:{test_name}"
+                results.append(
+                    CheckResult(
+                        check_name=f"default_boh_status[{test_id}]",
+                        passed=passed,
+                        message=f"Default node result status is '{status}'",
+                        expected="PASSED",
+                        actual=status,
+                    )
+                )
 
-                    # Validate against default thresholds if available
-                    m_type = nodepool_machine_types.get(
-                        nodepool_name, "default"
+                # Validate against default thresholds if available
+                m_type = nodepool_machine_types.get(nodepool_name, "default")
+                def_metrics = self.resolve_default_thresholds(
+                    machine_type=m_type, test_name=test_name
+                )
+                if def_metrics:
+                    ctx = ValidationContext.from_boh_result(
+                        boh_match=r,
+                        target_scenario={
+                            "nodepool": nodepool_name,
+                            "test": test_name,
+                        },
+                        combined_logs=combined_output,
+                        stderr=stderr,
                     )
-                    def_metrics = self.resolve_default_thresholds(
-                        machine_type=m_type, test_name=test_name
-                    )
-                    if def_metrics:
-                        ctx = ValidationContext.from_boh_result(
-                            boh_match=r,
-                            target_scenario={
-                                "nodepool": nodepool_name,
-                                "test": test_name,
-                            },
-                            combined_logs=combined_output,
-                            stderr=stderr,
-                        )
-                        sub_report = self.validate(
-                            ctx, {"metrics": def_metrics}
-                        )
-                        results.extend(sub_report.results)
+                    sub_report = self.validate(ctx, {"metrics": def_metrics})
+                    results.extend(sub_report.results)
 
         overall_pass = all(r.passed for r in results) if results else True
         return ValidationReport(passed=overall_pass, results=results)
+
+    def _validate_degraded_links_from_boh(
+        self,
+        test_entries: List[Dict[str, Any]],
+        test_name: str,
+        scenario: Dict[str, Any],
+        combined_output: str,
+        stderr: str,
+    ) -> List[CheckResult]:
+        """Checks every degraded_links entry against matching BoH results."""
+        results: List[CheckResult] = []
+        non_link_spec = {
+            k: v
+            for k, v in scenario.items()
+            if k != "degraded_links" and k not in METADATA_KEYS
+        }
+        for exp_link in scenario["degraded_links"]:
+            if not isinstance(exp_link, dict):
+                results.append(
+                    CheckResult(
+                        check_name=f"degraded_links[{test_name}]",
+                        passed=False,
+                        message=(
+                            f"Invalid degraded_links entry for '{test_name}': "
+                            "expected dict"
+                        ),
+                        expected="dict with source/target/metrics",
+                        actual=exp_link,
+                    )
+                )
+                continue
+
+            src = exp_link.get("source")
+            tgt = exp_link.get("target")
+            if (src is not None and not _is_valid_endpoint(src)) or (
+                tgt is not None and not _is_valid_endpoint(tgt)
+            ):
+                results.append(
+                    CheckResult(
+                        check_name=f"degraded_links[{test_name}]",
+                        passed=False,
+                        message=(
+                            f"Invalid link endpoint in '{test_name}': "
+                            "source and target must specify nodepool/index"
+                        ),
+                        expected=exp_link,
+                        actual={"source": src, "target": tgt},
+                    )
+                )
+                continue
+
+            pairwise = (
+                [
+                    r
+                    for r in test_entries
+                    if _matches_endpoint(r, src) and _matches_endpoint(r, tgt)
+                ]
+                if src and tgt
+                else []
+            )
+            if pairwise:
+                groups = [("pair", pairwise)]
+            else:
+                # When both endpoints are specified and no pairwise entry
+                # matched, fall back only to single-node entries so unrelated
+                # pairs (e.g. A-C and B-D) cannot satisfy an A-B expectation.
+                fallback_entries = (
+                    [
+                        r
+                        for r in test_entries
+                        if not isinstance(r.get("target_resources"), list)
+                        or len(r["target_resources"]) <= 1
+                    ]
+                    if src and tgt
+                    else test_entries
+                )
+                groups = []
+                if src:
+                    groups.append(
+                        (
+                            "source",
+                            [
+                                r
+                                for r in fallback_entries
+                                if _matches_endpoint(r, src)
+                            ],
+                        )
+                    )
+                if tgt:
+                    groups.append(
+                        (
+                            "target",
+                            [
+                                r
+                                for r in fallback_entries
+                                if _matches_endpoint(r, tgt)
+                            ],
+                        )
+                    )
+                if not groups:
+                    results.append(
+                        CheckResult(
+                            check_name=f"degraded_links[{test_name}]",
+                            passed=False,
+                            message=(
+                                f"Degraded link for '{test_name}' specifies "
+                                "neither source nor target"
+                            ),
+                            expected=exp_link,
+                            actual=None,
+                        )
+                    )
+                    continue
+
+            for label, entries in groups:
+                if not entries:
+                    results.append(
+                        CheckResult(
+                            check_name=f"degraded_links[{test_name}:{label}]",
+                            passed=False,
+                            message=(
+                                f"Missing {label} result for test '{test_name}'"
+                            ),
+                            expected=exp_link,
+                            actual=[],
+                        )
+                    )
+                    continue
+                for entry in entries:
+                    ctx = ValidationContext.from_boh_result(
+                        boh_match=entry,
+                        target_scenario=scenario,
+                        combined_logs=combined_output,
+                        stderr=stderr,
+                    )
+                    scope = _entry_scope(test_name, entry, label)
+                    if non_link_spec:
+                        results.extend(
+                            _scope_results(
+                                self.validate(ctx, non_link_spec).results, scope
+                            )
+                        )
+                    if "degraded_links" in entry:
+                        exp_metrics = exp_link.get("metrics")
+                        if not isinstance(exp_metrics, dict) or not exp_metrics:
+                            results.append(
+                                _check_entry_link_metrics(ctx, exp_link, scope)
+                            )
+                        else:
+                            results.extend(
+                                _scope_results(
+                                    [check_degraded_links(ctx, [exp_link])],
+                                    scope,
+                                )
+                            )
+                    else:
+                        results.append(
+                            _check_entry_link_metrics(ctx, exp_link, scope)
+                        )
+        return results

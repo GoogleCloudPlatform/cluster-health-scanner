@@ -514,37 +514,29 @@ class TestIntegrationValidator(unittest.TestCase):
         )
         self.assertTrue(report.passed)
 
-    def test_multi_workload_candidate_selection(self):
-        """Verifies multi-workload test selects degraded candidate when
-        expecting DEGRADED.
-        """
+    def test_multi_workload_does_not_cherry_pick_passing_candidate(self):
+        """Verifies conflicting candidates fail unless narrowed by level."""
         validator = IntegrationValidator()
-        blueprint_config = {
-            "nodepools": [{"name": "gpu-a4x-pool-01", "count": 2}],
-            "test_scenarios": [
+        scenario = {
+            "test": "nccl-pairwise",
+            "outcome": "DEGRADED",
+            "degraded_links": [
                 {
-                    "test": "nccl-pairwise",
-                    "outcome": "DEGRADED",
-                    "degraded_links": [
-                        {
-                            "source": {
-                                "nodepool": "gpu-a4x-pool-01",
-                                "node_index": 0,
-                            },
-                            "target": {
-                                "nodepool": "gpu-a4x-pool-01",
-                                "node_index": 1,
-                            },
-                            "metrics": {"Bandwidth": 200.0},
-                        }
-                    ],
+                    "source": {"nodepool": "gpu-a4x-pool-01", "node_index": 0},
+                    "target": {"nodepool": "gpu-a4x-pool-01", "node_index": 1},
+                    "metrics": {"Bandwidth": 200.0},
                 }
             ],
+        }
+        blueprint_config = {
+            "nodepools": [{"name": "gpu-a4x-pool-01", "count": 2}],
+            "test_scenarios": [scenario],
         }
         mock_boh = {
             "results": [
                 {
                     "test_name": "nccl-pairwise",
+                    "test_level": "all-gather",
                     "status": "PASSED",
                     "target_resources": [
                         {"node_name": "node-1"},
@@ -554,6 +546,7 @@ class TestIntegrationValidator(unittest.TestCase):
                 },
                 {
                     "test_name": "nccl-pairwise",
+                    "test_level": "all-reduce",
                     "status": "FAILED",
                     "target_resources": [
                         {"node_name": "node-1"},
@@ -566,8 +559,606 @@ class TestIntegrationValidator(unittest.TestCase):
         report = validator.validate_boh_and_output(
             blueprint_config, mock_boh, exit_code=0
         )
+        self.assertFalse(report.passed)
+
+        # Narrowing explicitly with test_level evaluates only that sub-workload.
+        narrowed = {
+            **blueprint_config,
+            "test_scenarios": [{**scenario, "test_level": "all-reduce"}],
+        }
+        narrowed_report = validator.validate_boh_and_output(
+            narrowed, mock_boh, exit_code=0
+        )
         self.assertTrue(
-            report.passed, f"Report failed: {report.format_summary()}"
+            narrowed_report.passed,
+            f"Report failed: {narrowed_report.format_summary()}",
+        )
+
+    def test_missing_error_code_on_failed_test_fails(self):
+        validator = IntegrationValidator()
+        for expected in ("EXPECTED_ERR", "re:EXPECTED_.*"):
+            ctx = ValidationContext(actual_outcome="FAILED", error_code=None)
+            report = validator.validate(
+                ctx, {"outcome": "FAILED", "error_code": expected}
+            )
+            self.assertFalse(report.passed)
+            err_check = next(
+                r for r in report.results if r.check_name == "error_code"
+            )
+            self.assertFalse(err_check.passed)
+
+        # Also verify end-to-end via validate_boh_and_output.
+        blueprint = {
+            "nodepools": [{"name": "p1", "count": 1}],
+            "test_scenarios": [
+                {
+                    "nodepool": "p1",
+                    "node_index": 0,
+                    "test": "tpu-info",
+                    "outcome": "FAILED",
+                    "error_code": "EXPECTED_ERR",
+                }
+            ],
+        }
+        boh = {
+            "results": [
+                {
+                    "test_name": "tpu-info",
+                    "status": "FAILED",
+                    "target_resources": [{"node_name": "node-1"}],
+                }
+            ]
+        }
+        self.assertFalse(
+            validator.validate_boh_and_output(blueprint, boh, 0).passed
+        )
+
+    def test_missing_degraded_links_does_not_copy_expected_scenario(self):
+        expected_links = [
+            {
+                "source": {"nodepool": "p1", "node_index": 0},
+                "target": {"nodepool": "p1", "node_index": 1},
+                "metrics": {"Bandwidth": 15.0},
+            }
+        ]
+        ctx = ValidationContext.from_boh_result(
+            boh_match={"test_name": "tpu-network-stress", "status": "FAILED"},
+            target_scenario={
+                "test": "tpu-network-stress",
+                "degraded_links": expected_links,
+            },
+        )
+        self.assertEqual(ctx.degraded_links, [])
+
+        validator = IntegrationValidator()
+        report = validator.validate(ctx, {"degraded_links": expected_links})
+        self.assertFalse(report.passed)
+
+    def test_per_node_degraded_links_validates_actual_endpoints(self):
+        validator = IntegrationValidator()
+        blueprint = {
+            "nodepools": [{"name": "tpu-v6e-pool-01", "count": 4}],
+            "test_scenarios": [
+                {
+                    "test": "tpu-network-stress",
+                    "outcome": "DEGRADED",
+                    "degraded_links": [
+                        {
+                            "source": {
+                                "nodepool": "tpu-v6e-pool-01",
+                                "node_index": 1,
+                            },
+                            "target": {
+                                "nodepool": "tpu-v6e-pool-01",
+                                "node_index": 2,
+                            },
+                            "metrics": {"Bandwidth": 15.0},
+                        }
+                    ],
+                }
+            ],
+        }
+        good_boh = {
+            "results": [
+                {
+                    "test_name": "tpu-network-stress",
+                    "status": "FAILED",
+                    "target_resources": [{"node_name": "node-2"}],
+                    "metrics": [{"key": "Bandwidth", "value": 15.0}],
+                },
+                {
+                    "test_name": "tpu-network-stress",
+                    "status": "FAILED",
+                    "target_resources": [{"node_name": "node-3"}],
+                    "metrics": [{"key": "Bandwidth", "value": 15.0}],
+                },
+            ]
+        }
+        self.assertTrue(
+            validator.validate_boh_and_output(blueprint, good_boh, 0).passed
+        )
+
+        healthy_bw_boh = {
+            "results": [
+                good_boh["results"][0],
+                {
+                    "test_name": "tpu-network-stress",
+                    "status": "FAILED",
+                    "target_resources": [{"node_name": "node-3"}],
+                    "metrics": [{"key": "Bandwidth", "value": 300.0}],
+                },
+            ]
+        }
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                blueprint, healthy_bw_boh, 0
+            ).passed
+        )
+
+        # Missing target endpoint, missing metric key, wrong outcome, and
+        # pairwise FAILED entry with healthy bandwidth must all fail.
+        missing_target = {"results": [good_boh["results"][0]]}
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                blueprint, missing_target, 0
+            ).passed
+        )
+        missing_metric = {
+            "results": [
+                good_boh["results"][0],
+                {
+                    "test_name": "tpu-network-stress",
+                    "status": "FAILED",
+                    "target_resources": [{"node_name": "node-3"}],
+                    "metrics": [],
+                },
+            ]
+        }
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                blueprint, missing_metric, 0
+            ).passed
+        )
+        wrong_outcome = {
+            "results": [
+                good_boh["results"][0],
+                {
+                    "test_name": "tpu-network-stress",
+                    "status": "PASSED",
+                    "target_resources": [{"node_name": "node-3"}],
+                    "metrics": [{"key": "Bandwidth", "value": 15.0}],
+                },
+            ]
+        }
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                blueprint, wrong_outcome, 0
+            ).passed
+        )
+        pairwise_healthy_bw = {
+            "results": [
+                {
+                    "test_name": "tpu-network-stress",
+                    "status": "FAILED",
+                    "target_resources": [
+                        {"node_name": "node-2"},
+                        {"node_name": "node-3"},
+                    ],
+                    "metrics": [{"key": "Avg. Bus Bandwidth", "value": 5500.0}],
+                }
+            ]
+        }
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                blueprint, pairwise_healthy_bw, 0
+            ).passed
+        )
+
+        # Malformed link specs (string endpoint or empty dict) must fail.
+        for bad_link in (
+            {"source": "node-2", "metrics": {"Bandwidth": 15.0}},
+            {},
+        ):
+            bad_bp = {
+                "nodepools": [{"name": "tpu-v6e-pool-01", "count": 4}],
+                "test_scenarios": [
+                    {
+                        "test": "tpu-network-stress",
+                        "outcome": "DEGRADED",
+                        "degraded_links": [bad_link],
+                    }
+                ],
+            }
+            self.assertFalse(
+                validator.validate_boh_and_output(bad_bp, good_boh, 0).passed
+            )
+
+    def test_multiple_matching_non_link_candidates_all_validated(self):
+        validator = IntegrationValidator()
+        blueprint = {
+            "nodepools": [{"name": "p1", "count": 2}],
+            "test_scenarios": [
+                {
+                    "nodepool": "p1",
+                    "node_index": 0,
+                    "test": "gemm",
+                    "outcome": "PASSED",
+                    "metrics": {"Throughput": 50000.0},
+                }
+            ],
+        }
+        failed_entry = {
+            "test_name": "gemm",
+            "test_level": "stress",
+            "status": "FAILED",
+            "target_resources": [{"node_name": "node-1"}],
+            "metrics": [{"key": "Value", "value": 100.0}],
+        }
+        passed_entry = {
+            "test_name": "gemm",
+            "test_level": "",
+            "status": "PASSED",
+            "target_resources": [{"node_name": "node-1"}],
+            "metrics": [{"key": "Value", "value": 50000.0}],
+        }
+        # Both candidate orders must fail (no cherry-picking).
+        for ordered in (
+            [failed_entry, passed_entry],
+            [passed_entry, failed_entry],
+        ):
+            self.assertFalse(
+                validator.validate_boh_and_output(
+                    blueprint, {"results": ordered}, 0
+                ).passed
+            )
+
+        # Narrowing with test_level (including "") selects only that level.
+        empty_level_bp = {
+            **blueprint,
+            "test_scenarios": [
+                {**blueprint["test_scenarios"][0], "test_level": ""}
+            ],
+        }
+        self.assertTrue(
+            validator.validate_boh_and_output(
+                empty_level_bp, {"results": [failed_entry, passed_entry]}, 0
+            ).passed
+        )
+        missing_level_bp = {
+            **blueprint,
+            "test_scenarios": [
+                {**blueprint["test_scenarios"][0], "test_level": "nonexistent"}
+            ],
+        }
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                missing_level_bp, {"results": [failed_entry, passed_entry]}, 0
+            ).passed
+        )
+
+    def test_all_unusable_pools_rejects_zero_exit_and_generic_output(self):
+        validator = IntegrationValidator()
+        blueprint = {
+            "nodepools": [
+                {
+                    "name": "tpu-v6e-pool-01",
+                    "count": 2,
+                    "health": {
+                        "ready_count": 0,
+                        "unschedulable_count": 2,
+                        "busy_count": 0,
+                    },
+                }
+            ]
+        }
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                blueprint,
+                None,
+                exit_code=0,
+                stdout="No valid nodes remain available for testing.",
+            ).passed
+        )
+        for bad_msg in (
+            "some node was busy",
+            "node unavailable",
+            "Skipping TPU slice",
+        ):
+            self.assertFalse(
+                validator.validate_boh_and_output(
+                    blueprint, None, exit_code=1, stderr=bad_msg
+                ).passed
+            )
+        for ok_msg in (
+            "No valid nodes remain available for testing.",
+            "Stale CHS jobs found",
+        ):
+            self.assertTrue(
+                validator.validate_boh_and_output(
+                    blueprint, None, exit_code=1, stderr=ok_msg
+                ).passed
+            )
+
+    def test_partially_healthy_pools_are_validated_not_bypassed(self):
+        validator = IntegrationValidator()
+        for health in (
+            {"ready_count": 1, "unschedulable_count": 1, "busy_count": 0},
+            {"ready_count": 2, "unschedulable_count": 0, "busy_count": 1},
+            {"ready_count": None, "unschedulable_count": None, "busy_count": 1},
+        ):
+            bp = {
+                "nodepools": [{"name": "pool-1", "count": 2, "health": health}]
+            }
+            # Must NOT treat as all-unusable when usable_nodes > 0.
+            self.assertFalse(
+                validator.validate_boh_and_output(
+                    bp,
+                    None,
+                    exit_code=1,
+                    stderr="No valid nodes remain available for testing.",
+                ).passed
+            )
+            # Must validate actual BoH results on exit_code=0.
+            ok_boh = {
+                "results": [{"test_name": "tpu-info", "status": "PASSED"}]
+            }
+            self.assertTrue(
+                validator.validate_boh_and_output(
+                    bp, ok_boh, exit_code=0
+                ).passed
+            )
+            bad_boh = {
+                "results": [{"test_name": "tpu-info", "status": "FAILED"}]
+            }
+            self.assertFalse(
+                validator.validate_boh_and_output(
+                    bp, bad_boh, exit_code=0
+                ).passed
+            )
+
+    def test_nan_and_bool_rejected_and_empty_results_fail(self):
+        validator = IntegrationValidator()
+        self.assertFalse(
+            validator.validate(
+                ValidationContext(metrics={"bw": float("nan")}),
+                {"metrics": {"bw": {"min": 10.0, "max": 20.0}}},
+            ).passed
+        )
+        self.assertFalse(
+            validator.validate(
+                ValidationContext(metrics={"bw": False}),
+                {"metrics": {"bw": {"max": 20.0}}},
+            ).passed
+        )
+        self.assertFalse(
+            validator.validate(
+                ValidationContext(
+                    degraded_links=[{"metrics": {"Bandwidth": float("nan")}}]
+                ),
+                {"degraded_links": [{"metrics": {"Bandwidth": 15.0}}]},
+            ).passed
+        )
+        # Empty test_results with no scenarios must fail, not pass on exit 0.
+        bp_empty = {"nodepools": [{"name": "p1", "count": 1}]}
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                bp_empty, {"report_id": "r1", "test_results": []}, exit_code=0
+            ).passed
+        )
+        # Metadata-only scenario with missing result must fail.
+        bp_meta = {
+            "nodepools": [{"name": "p1", "count": 1}],
+            "test_scenarios": [
+                {"nodepool": "p1", "node_index": 0, "test": "tpu-info"}
+            ],
+        }
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                bp_meta, {"results": []}, exit_code=0
+            ).passed
+        )
+
+    def test_default_path_rejects_missing_status_and_malformed_entries(self):
+        validator = IntegrationValidator()
+        bp = {"nodepools": [{"name": "p1", "count": 1}]}
+        # Missing status must not default to PASSED.
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                bp, {"results": [{"test_name": "tpu-info"}]}, exit_code=0
+            ).passed
+        )
+        # Non-dict BoH entry must fail rather than being silently skipped.
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                bp, {"results": ["not-a-dict"]}, exit_code=0
+            ).passed
+        )
+
+    def test_malformed_scenarios_metrics_and_degraded_links_fail(self):
+        validator = IntegrationValidator()
+        ok_boh = {
+            "results": [
+                {
+                    "test_name": "tpu-info",
+                    "status": "PASSED",
+                    "target_resources": [{"node_name": "node-1"}],
+                }
+            ]
+        }
+        # Non-list test_scenarios (e.g. missing YAML '-' prefix) must fail.
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                {
+                    "nodepools": [{"name": "p1", "count": 1}],
+                    "test_scenarios": {"test": "tpu-info", "outcome": "FAILED"},
+                },
+                ok_boh,
+                exit_code=0,
+            ).passed
+        )
+        # Non-dict item in test_scenarios must fail.
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                {
+                    "nodepools": [{"name": "p1", "count": 1}],
+                    "test_scenarios": ["not-a-dict"],
+                },
+                ok_boh,
+                exit_code=0,
+            ).passed
+        )
+        # YAML outcome: null must fail cleanly rather than raising.
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                {
+                    "nodepools": [{"name": "p1", "count": 1}],
+                    "test_scenarios": [
+                        {
+                            "nodepool": "p1",
+                            "node_index": 0,
+                            "test": "tpu-info",
+                            "outcome": None,
+                        }
+                    ],
+                },
+                ok_boh,
+                exit_code=0,
+            ).passed
+        )
+
+        # Empty/typo threshold dicts and NaN==NaN exact matches must fail.
+        ctx_bw = ValidationContext(metrics={"bw": 100.0})
+        for bad_spec in ({}, {"maximum": 200.0}, {"min": None}):
+            self.assertFalse(
+                validator.validate(ctx_bw, {"metrics": {"bw": bad_spec}}).passed
+            )
+        ctx_nan = ValidationContext(metrics={"bw": float("nan")})
+        self.assertFalse(
+            validator.validate(
+                ctx_nan, {"metrics": {"bw": float("nan")}}
+            ).passed
+        )
+        self.assertFalse(
+            validator.validate(
+                ctx_nan, {"metrics": {"bw": {"exact": float("nan")}}}
+            ).passed
+        )
+
+        # Non-dict metrics in check_degraded_links must fail cleanly, not crash.
+        self.assertFalse(
+            validator.validate(
+                ValidationContext(
+                    degraded_links=[{"metrics": {"Bandwidth": 10.0}}]
+                ),
+                {"degraded_links": [{"metrics": "bad"}]},
+            ).passed
+        )
+
+        # Malformed degraded_links and endpoints must fail.
+        link_boh = {
+            "results": [
+                {
+                    "test_name": "nccl-pairwise",
+                    "status": "FAILED",
+                    "target_resources": [
+                        {"node_name": "node-1"},
+                        {"node_name": "node-2"},
+                    ],
+                    "metrics": [{"key": "Avg. Bus Bandwidth", "value": 10.0}],
+                }
+            ]
+        }
+        for bad_links in (
+            None,
+            [],
+            {"source": {"nodepool": "p1", "node_index": 0}},
+            [
+                {
+                    "source": {},
+                    "target": {"nodepool": "p1", "node_index": 1},
+                    "metrics": {"Bandwidth": 15.0},
+                }
+            ],
+            [
+                {
+                    "source": {"node": "node-1"},
+                    "metrics": {"Bandwidth": 15.0},
+                }
+            ],
+            [
+                {
+                    "source": {"nodepool": "p1", "node_index": True},
+                    "metrics": {"Bandwidth": 15.0},
+                }
+            ],
+        ):
+            self.assertFalse(
+                validator.validate_boh_and_output(
+                    {
+                        "nodepools": [{"name": "p1", "count": 2}],
+                        "test_scenarios": [
+                            {
+                                "test": "nccl-pairwise",
+                                "degraded_links": bad_links,
+                            }
+                        ],
+                    },
+                    link_boh,
+                    exit_code=0,
+                ).passed
+            )
+
+        # Unrelated pairwise entries (node-1<->node-3 and node-2<->node-4)
+        # must NOT satisfy a degraded_links expectation for node-1<->node-2.
+        unrelated_pairs_boh = {
+            "results": [
+                {
+                    "test_name": "nccl-pairwise",
+                    "status": "FAILED",
+                    "target_resources": [
+                        {"node_name": "node-1"},
+                        {"node_name": "node-3"},
+                    ],
+                    "metrics": [{"key": "Avg. Bus Bandwidth", "value": 100.0}],
+                },
+                {
+                    "test_name": "nccl-pairwise",
+                    "status": "FAILED",
+                    "target_resources": [
+                        {"node_name": "node-2"},
+                        {"node_name": "node-4"},
+                    ],
+                    "metrics": [{"key": "Avg. Bus Bandwidth", "value": 100.0}],
+                },
+            ]
+        }
+        self.assertFalse(
+            validator.validate_boh_and_output(
+                {
+                    "nodepools": [{"name": "p1", "count": 4}],
+                    "test_scenarios": [
+                        {
+                            "test": "nccl-pairwise",
+                            "outcome": "DEGRADED",
+                            "degraded_links": [
+                                {
+                                    "source": {
+                                        "nodepool": "p1",
+                                        "node_index": 0,
+                                    },
+                                    "target": {
+                                        "nodepool": "p1",
+                                        "node_index": 1,
+                                    },
+                                    "metrics": {"Bandwidth": 200.0},
+                                }
+                            ],
+                        }
+                    ],
+                },
+                unrelated_pairs_boh,
+                exit_code=0,
+            ).passed
         )
 
     def _stream_ctx(self, metrics):
@@ -692,8 +1283,8 @@ class TestIntegrationTestUtil(unittest.TestCase):
                     "name": "tpu-v6e-pool-01",
                     "count": 2,
                     "health": {
-                        "ready_count": 1,
-                        "unschedulable_count": 1,
+                        "ready_count": 0,
+                        "unschedulable_count": 2,
                         "busy_count": 0,
                     },
                 },
@@ -701,8 +1292,8 @@ class TestIntegrationTestUtil(unittest.TestCase):
                     "name": "tpu-v6e-pool-02",
                     "count": 2,
                     "health": {
-                        "ready_count": 2,
-                        "unschedulable_count": 0,
+                        "ready_count": 1,
+                        "unschedulable_count": 1,
                         "busy_count": 1,
                     },
                 },
@@ -710,16 +1301,7 @@ class TestIntegrationTestUtil(unittest.TestCase):
         }
         stdout = ""
         stderr = (
-            "WARNING chs.schedulers.kubernetes:kubernetes.py:1023 "
-            "Skipping TPU slice 'tpu-v6e-pool-01': "
-            "TPU tests require the entire slice to be available and idle, "
-            "but the following node(s) are currently busy or unavailable: "
-            "node-2\n"
-            "WARNING chs.schedulers.kubernetes:kubernetes.py:1023 "
-            "Skipping TPU slice 'tpu-v6e-pool-02': "
-            "TPU tests require the entire slice to be available and idle, "
-            "but the following node(s) are currently busy or unavailable: "
-            "node-3\n"
+            "Skipped 4 node(s) due to unavailable or busy state.\n"
             "No valid nodes remain available for testing."
         )
 

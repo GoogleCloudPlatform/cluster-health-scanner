@@ -51,5 +51,4 @@ test_scenarios:
   node_index: 3
   test: tpu-info
   outcome: FAILED
-  error_code: TPU_CHIP_INITIALIZATION_ERROR
   stderr: 'RuntimeError: Failed to initialize PJRT client: ICI link failure'

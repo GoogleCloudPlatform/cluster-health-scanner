@@ -97,7 +97,7 @@ TPU_NETWORK_STRESS_TEMPLATE = (
 )
 
 GPU_DCGM_TEMPLATE = """\
-| Diagnostic Test | Pass |
+| diagnostic | Pass |
 | | GPU0: Pass |
 | DCGM Version | 3.1.7 |
 | Driver Version Detected | 535.104 |
