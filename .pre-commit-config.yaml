@@ -55,7 +55,7 @@ repos:
         files: ^requirements(-system)?\.txt$
     -   id: coverage
         name: unit tests and coverage
-        entry: bash -c 'env PYTHONPATH=src coverage run -m unittest discover tests && coverage report --fail-under=65'
+        entry: bash -c 'env PYTHONPATH=src coverage run -m pytest --ignore=tests/integration && coverage report --fail-under=65'
         language: system
         types: [python]
         pass_filenames: false

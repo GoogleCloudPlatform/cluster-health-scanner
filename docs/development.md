@@ -14,18 +14,17 @@ Requires Python 3.12+ and `git`.
    git remote add upstream https://github.com/GoogleCloudPlatform/cluster-health-scanner.git
    ```
 
-2. Create a virtual environment and install CHS in editable mode:
+2. Create a virtual environment and install CHS with test dependencies in editable mode:
 
    ```bash
    python3 -m venv venv
    source venv/bin/activate
-   pip install -e .
+   pip install -e ".[test]"
    ```
 
-3. Install the pre-commit hooks (runs formatting and lint checks on `git commit`):
+3. Install the pre-commit hooks (runs formatting, lint, and unit test checks on `git commit`):
 
    ```bash
-   pip install pre-commit
    pre-commit install
    ```
 
@@ -49,11 +48,11 @@ Run the linter/formatter hooks and the unit test suite from the repository root 
 pre-commit run --all-files
 
 # Run all unit tests with coverage
-coverage run -m unittest discover tests
+coverage run -m pytest --ignore=tests/integration
 coverage report --fail-under=65
 
 # Run a single test file
-python3 -m unittest tests/test_ramble_manager.py
+pytest tests/test_ramble_manager.py
 ```
 
 ### Building the container image locally (optional)
