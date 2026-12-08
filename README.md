@@ -33,7 +33,7 @@ Sample interactive health report (`bill_of_health.html`):
 
 ## Installation
 
-Install CHS using either the Python package or the container image on the machine that runs the tests — **any machine with `kubectl` access** for Kubernetes, the **controller or login node** for Slurm, or **the TPU or GPU VM itself** for standalone mode (see [Where to run](#where-to-run) for environment setup).
+Install CHS using either the Python package or the container image on the machine that runs the tests — **any machine with a kubeconfig** for Kubernetes, the **controller or login node** for Slurm, or **the TPU or GPU VM itself** for standalone mode (see [Where to run](#where-to-run) for environment setup).
 
 ### Option 1: Python package
 
@@ -95,7 +95,7 @@ Define a `chs` alias so that `chs` commands can be run directly:
 
 Where you run CHS depends on the environment that you're testing:
 
-- **Kubernetes:** Run CHS from **any machine with `kubectl` access** to the cluster, such as your **local machine** or **Cloud Shell**. Authenticate and fetch cluster credentials before running:
+- **Kubernetes:** Run CHS from **any machine with a kubeconfig** for the cluster, such as your **local machine** or **Cloud Shell**. Authenticate and fetch cluster credentials before running:
   ```bash
   gcloud auth application-default login
   gcloud container clusters get-credentials <cluster_name> --location <region_or_zone> --project <project_id>
