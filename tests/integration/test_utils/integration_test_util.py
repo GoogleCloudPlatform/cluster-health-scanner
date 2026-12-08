@@ -16,12 +16,15 @@ import contextlib
 import io
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 from typing import Any, Dict, Optional, Tuple
+from unittest import mock
 import pytest
 import yaml
 
+from chs import ramble_manager
 from chs.cli import cli
 import chs.exceptions as ex
 from chs.utils.app_data import ChsAppData
@@ -30,6 +33,7 @@ from tests.integration.create_kind_cluster import (
     sanitize_k8s_name,
 )
 from tests.integration.mocks.gcp_mock import mock_gce_instances, mock_gcs_bucket
+from tests.integration.mocks.output_generator import RambleOutputGenerator
 from tests.integration.mocks.ramble_mock import mock_ramble_workloads
 from tests.integration.test_utils.validator import (
     IntegrationValidator,
@@ -38,6 +42,9 @@ from tests.integration.test_utils.validator import (
 
 
 import sys
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 class TeeStream:
@@ -49,7 +56,7 @@ class TeeStream:
 
     def write(self, data: str) -> int:
         ret = self.original_stream.write(data)
-        self.buffer_io.write(data)
+        self.buffer_io.write(_ANSI_ESCAPE_RE.sub("", data))
         return ret
 
     def flush(self) -> None:
@@ -124,6 +131,25 @@ def get_run_boh(
     return None, None
 
 
+def extract_run_id(output: str) -> Optional[str]:
+    """Extracts the Run ID printed by `chs run`, if present."""
+    clean = _ANSI_ESCAPE_RE.sub("", output)
+    match = re.search(r"Run ID:\s*([a-zA-Z0-9_\-]+)", clean)
+    return match.group(1) if match else None
+
+
+def get_workspace_dir(
+    run_id: str, app_data: Optional[ChsAppData] = None
+) -> Optional[str]:
+    """Returns the workspace directory path for run_id, or None."""
+    data = app_data or ChsAppData()
+    try:
+        workspace_name = data.resolve_run_id(run_id)
+    except ex.WorkspaceNotFoundException:
+        return None
+    return os.path.join(data.get_workspaces_dir(), workspace_name)
+
+
 def validate_integration_run(
     blueprint_config: Dict[str, Any],
     exit_code: int,
@@ -132,8 +158,7 @@ def validate_integration_run(
 ) -> ValidationReport:
     """Evaluates the integration test run using IntegrationValidator."""
     combined_output = f"{stdout}\n{stderr}"
-    run_id_match = re.search(r"Run ID:\s*([a-zA-Z0-9_\-]+)", combined_output)
-    run_id = run_id_match.group(1) if run_id_match else None
+    run_id = extract_run_id(combined_output)
 
     boh = None
     if run_id:
@@ -152,15 +177,75 @@ def validate_integration_run(
 
 
 @contextlib.contextmanager
-def mock_chs_environment(cluster_name: str, output_gen):
+def mock_chs_environment(
+    cluster_name: str,
+    output_gen,
+    *,
+    job_mutator=None,
+    captured_manifests=None,
+):
     """Consolidated context manager mocking all external network boundaries
     (GCP, GCS, Ramble) required to run CHS suites.
     """
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock_gce_instances(cluster_name))
         stack.enter_context(mock_gcs_bucket())
-        stack.enter_context(mock_ramble_workloads(output_gen))
+        stack.enter_context(
+            mock_ramble_workloads(
+                output_gen,
+                job_mutator=job_mutator,
+                captured_manifests=captured_manifests,
+            )
+        )
         yield
+
+
+@contextlib.contextmanager
+def fast_poll_context(interval: int = 1):
+    """Temporarily forces RambleManager.wait_for_jobs to poll at interval."""
+    original_wait = ramble_manager.RambleManager.wait_for_jobs
+
+    def fast_wait(self, app_data, poll_interval=interval, tier=None):
+        return original_wait(self, app_data, poll_interval=interval, tier=tier)
+
+    with mock.patch.object(
+        ramble_manager.RambleManager, "wait_for_jobs", fast_wait
+    ):
+        yield
+
+
+def use_fast_poll(monkeypatch, interval: int = 1) -> None:
+    """Shortens RambleManager's job poll interval to interval for Kind."""
+    original_wait = ramble_manager.RambleManager.wait_for_jobs
+
+    def fast_wait(self, app_data, poll_interval=interval, tier=None):
+        return original_wait(self, app_data, poll_interval=interval, tier=tier)
+
+    monkeypatch.setattr(
+        ramble_manager.RambleManager, "wait_for_jobs", fast_wait
+    )
+
+
+def run_mocked_chs(
+    cluster: dict,
+    args: list[str],
+    *,
+    job_mutator=None,
+    captured_manifests=None,
+) -> tuple[int, str, Optional[str], Optional[Path]]:
+    """Runs CHS in-process behind integration mocks and resolves workspace."""
+    output_gen = RambleOutputGenerator(cluster["_config_path_str"])
+    with mock_chs_environment(
+        cluster["cluster_name"],
+        output_gen,
+        job_mutator=job_mutator,
+        captured_manifests=captured_manifests,
+    ):
+        exit_code, stdout, stderr = run_cli_and_capture(args)
+    output = f"{stdout}\n{stderr}"
+    run_id = extract_run_id(output)
+    ws_dir = get_workspace_dir(run_id) if run_id else None
+    return exit_code, output, run_id, Path(ws_dir) if ws_dir else None
 
 
 def get_nodepools_csv(cluster_config: dict) -> str:

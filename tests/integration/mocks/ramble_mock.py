@@ -12,20 +12,35 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
 import contextlib
+import copy
 import glob
 import os
-import base64
-import yaml
 from unittest import mock
+
+import yaml
 from chs.ramble_manager import RambleManager
 from tests.integration.mocks.mock_utils import generate_pod_mock_command
 
 
 @contextlib.contextmanager
-def mock_ramble_workloads(output_generator):
-    """Intercepts Ramble YAML generation to replace heavy TPU tests
-    with simple alpine mocks.
+def mock_ramble_workloads(
+    output_generator,
+    *,
+    job_mutator=None,
+    captured_manifests=None,
+):
+    """Intercepts Ramble YAML generation to replace heavy accelerator tests
+    with lightweight alpine mocks.
+
+    Args:
+      output_generator: Generator supplying healthy/degraded log templates.
+      job_mutator: Optional callback ``(test_name, docs) -> None`` run after
+        the default alpine rewrite to inject faults (timeouts, bad images,
+        initContainers, non-zero exits, etc.).
+      captured_manifests: Optional dict populated with deep copies of the
+        unmodified Ramble-generated YAML docs keyed by ``test_name``.
     """
 
     original_setup = RambleManager.setup_workspace
@@ -35,9 +50,11 @@ def mock_ramble_workloads(output_generator):
         original_setup(self, *args, **kwargs)
 
         # Before CHS executes the generated manifests, overwrite them!
-        manifest_files = glob.glob(
-            os.path.join(self.path, "experiments", "**", "*.yaml"),
-            recursive=True,
+        manifest_files = sorted(
+            glob.glob(
+                os.path.join(self.path, "experiments", "**", "*.yaml"),
+                recursive=True,
+            )
         )
         for manifest_path in manifest_files:
             # manifest_path looks like:
@@ -63,6 +80,12 @@ def mock_ramble_workloads(output_generator):
             with open(manifest_path, "r") as f:
                 docs = list(yaml.safe_load_all(f))
 
+            if captured_manifests is not None:
+                captured_manifests.setdefault(test_name, []).append(
+                    copy.deepcopy([d for d in docs if d])
+                )
+
+            sleep_sec = int(os.environ.get("CHS_MOCK_POD_SLEEP_SEC", "1"))
             cleaned_docs = []
             for doc in docs:
                 if not doc:
@@ -74,9 +97,34 @@ def mock_ramble_workloads(output_generator):
 
                 specs = []
                 if doc.get("kind") == "Job":
+                    job_name = doc.get("metadata", {}).get("name")
                     job_spec = doc.get("spec", {})
-                    job_spec["activeDeadlineSeconds"] = 75
-                    specs.append(job_spec.get("template", {}).get("spec", {}))
+                    job_spec["activeDeadlineSeconds"] = max(75, sleep_sec + 30)
+                    pod_spec = job_spec.get("template", {}).get("spec", {})
+                    if job_name and (
+                        job_spec.get("parallelism", 1) > 1
+                        or job_spec.get("completions", 1) > 1
+                    ):
+                        affinity = pod_spec.get("affinity") or {}
+                        pod_spec["affinity"] = affinity
+                        anti = affinity.setdefault("podAntiAffinity", {})
+                        required = anti.setdefault(
+                            "requiredDuringSchedulingIgnoredDuringExecution",
+                            [],
+                        )
+                        required.append(
+                            {
+                                "labelSelector": {
+                                    "matchLabels": {
+                                        "batch.kubernetes.io/job-name": (
+                                            job_name
+                                        )
+                                    }
+                                },
+                                "topologyKey": "kubernetes.io/hostname",
+                            }
+                        )
+                    specs.append(pod_spec)
                 elif doc.get("kind") == "Pod":
                     specs.append(doc.get("spec", {}))
 
@@ -107,12 +155,13 @@ def mock_ramble_workloads(output_generator):
                         c["command"] = [
                             "/bin/sh",
                             "-c",
-                            'MY_NODE_NAME="${MY_NODE_NAME:-'
-                            '$(hostname)}"; '
-                            f"sleep 1; {final_cmd}",
+                            f"sleep {sleep_sec}; {final_cmd}",
                         ]
                         if "resources" in c:
                             c["resources"] = {}
+
+            if job_mutator is not None:
+                job_mutator(test_name, cleaned_docs)
 
             with open(manifest_path, "w") as f:
                 yaml.dump_all(cleaned_docs, f)

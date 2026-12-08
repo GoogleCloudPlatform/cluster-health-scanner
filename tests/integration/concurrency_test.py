@@ -17,21 +17,25 @@
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import time
 
 import pytest
 
+from chs.core.report_data import NodeStatus
 from chs.utils.app_data import ChsAppData
 from tests.integration.mocks.mock_utils import resolve_node_mapping
 from tests.integration.mocks.output_generator import RambleOutputGenerator
+from tests.integration.test_utils import boh_assertions
 from tests.integration.test_utils import chs_cluster_state as cluster_state
 from tests.integration.test_utils import integration_test_util as test_utils
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GPU_CONFIG = "concurrency/gpu_a4x_four_nodes.yaml"
 TPU_CONFIG = "tpu/tpu7x/multi_pool_2x2x2_2x2x4.yaml"
+TPU_HEALTHY_POOLS_CONFIG = "scenarios/tpu7x_two_healthy_pools.yaml"
 TPU_DYNAMIC_SLICE_CONFIG = "concurrency/tpu7x_dynamic_slices.yaml"
 GPU_TEST = "nvidia-smi"
 TPU_TEST = "tpu-info"
@@ -89,14 +93,7 @@ def _owned_by(names: set[str], run_id: str) -> set[str]:
 
 
 def _assert_run_left_nothing_behind(run_id: str) -> None:
-    assert cluster_state.namespace_exists()
-    leftovers = {
-        "Jobs": _owned_by(cluster_state.job_names(), run_id),
-        "Services": _owned_by(cluster_state.service_names(), run_id),
-        "Secrets": _owned_by(cluster_state.secret_names(), run_id),
-    }
-    for kind, names in leftovers.items():
-        assert not names, f"Run {run_id} left {kind}: {names}"
+    cluster_state.assert_run_left_nothing_behind(run_id)
 
 
 def _skip_counts_by_run(log_text: str) -> dict[str, set[int]]:
@@ -161,8 +158,13 @@ def tpu_dynamic_slice_cluster():
     return test_utils.provision_kind_cluster(TPU_DYNAMIC_SLICE_CONFIG)
 
 
+@pytest.fixture(scope="class")
+def tpu_healthy_pools_cluster():
+    return test_utils.provision_kind_cluster(TPU_HEALTHY_POOLS_CONFIG)
+
+
 class _MockedChsProcess:
-    """A GPU `chs run` in its own process, like another terminal or user."""
+    """A `chs run` in its own process, like another terminal or user."""
 
     def __init__(
         self,
@@ -178,7 +180,16 @@ class _MockedChsProcess:
 
     @classmethod
     def start(
-        cls, run_id: str, nodes: str, tmp_path: Path, data_home: Path
+        cls,
+        run_id: str,
+        target: str,
+        tmp_path: Path,
+        data_home: Path,
+        *,
+        config_path: str = GPU_CONFIG,
+        test: str = GPU_TEST,
+        target_flag: str = "--nodes",
+        extra_env: dict[str, str] | None = None,
     ) -> "_MockedChsProcess":
         """Starts the run with CHS app data stored under data_home."""
         app_data = ChsAppData(data_dir=str(data_home / "chs"))
@@ -187,37 +198,48 @@ class _MockedChsProcess:
         chs_args = [
             "run",
             "--tests",
-            GPU_TEST,
-            "--nodes",
-            nodes,
+            test,
+            target_flag,
+            target,
             "--run-id",
             run_id,
+            "--storage-path",
+            str(tmp_path / f"{run_id}-out"),
             "-y",
         ]
+        env = {
+            **os.environ,
+            "XDG_DATA_HOME": str(data_home),
+            **(extra_env or {}),
+        }
         with open(log_path, "w") as log_file:
             process = subprocess.Popen(
                 [
                     sys.executable,
                     "-m",
                     "tests.integration.test_utils.mocked_chs_cli",
-                    GPU_CONFIG,
+                    config_path,
                     "--",
                     *chs_args,
                 ],
                 cwd=REPO_ROOT,
-                env={**os.environ, "XDG_DATA_HOME": str(data_home)},
+                env=env,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 text=True,
+                start_new_session=True,
             )
         return cls(run_id, process, app_data, log_path)
 
     def kill_if_running(self) -> None:
         if self.process.poll() is None:
-            self.process.kill()
-            self.process.wait()
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.process.wait(timeout=10)
 
-    def _recorded_run_id(self) -> str:
+    def recorded_run_id(self) -> str:
         """Returns the generated run ID that CHS recorded for this run."""
         recorded = [
             run["run_id"]
@@ -232,22 +254,25 @@ class _MockedChsProcess:
     def output(self) -> str:
         return self.log_path.read_text()
 
-    def assert_succeeded(self) -> None:
+    def assert_succeeded(self) -> tuple[dict, Path]:
         self.process.wait(timeout=SUBPROCESS_TIMEOUT_SEC)
         assert (
             self.process.returncode == 0
         ), f"Run {self.run_id} failed:\n{self.output()}"
-        recorded_run_id = self._recorded_run_id()
-        boh, _ = test_utils.get_run_boh(self.app_data, recorded_run_id)
-        assert boh, f"Run {self.run_id} produced no Bill of Health."
+        recorded_run_id = self.recorded_run_id()
+        boh, boh_file = test_utils.get_run_boh(self.app_data, recorded_run_id)
+        assert (
+            boh and boh_file
+        ), f"Run {self.run_id} produced no Bill of Health."
         _assert_run_left_nothing_behind(self.run_id)
+        return boh, Path(boh_file)
 
 
-def _wait_for_jobs_of(run: _MockedChsProcess) -> None:
-    """Blocks until the run has submitted Jobs to the cluster."""
+def _wait_for_jobs_of(run: _MockedChsProcess, *, min_jobs: int = 1) -> None:
+    """Blocks until the run has submitted at least min_jobs Jobs."""
     deadline = time.monotonic() + SUBPROCESS_TIMEOUT_SEC
     while time.monotonic() < deadline:
-        if _owned_by(cluster_state.job_names(), run.run_id):
+        if len(_owned_by(cluster_state.job_names(), run.run_id)) >= min_jobs:
             return
         if run.process.poll() is not None:
             pytest.fail(
@@ -255,7 +280,7 @@ def _wait_for_jobs_of(run: _MockedChsProcess) -> None:
                 f"{run.output()}"
             )
         time.sleep(JOB_POLL_INTERVAL_SEC)
-    pytest.fail(f"Run {run.run_id} submitted no Jobs in time.")
+    pytest.fail(f"Run {run.run_id} submitted fewer than {min_jobs} Jobs.")
 
 
 def _assert_staggered_disjoint_runs_succeed(
@@ -263,11 +288,15 @@ def _assert_staggered_disjoint_runs_succeed(
 ) -> None:
     """Starts a second run on disjoint nodes once the first has Jobs."""
     first = _MockedChsProcess.start(
-        "in-flight", "node-1,node-2", tmp_path, first_data_home
+        "in-flight",
+        "node-1,node-2",
+        tmp_path,
+        first_data_home,
+        extra_env={"CHS_MOCK_POD_SLEEP_SEC": "6"},
     )
     runs = [first]
     try:
-        _wait_for_jobs_of(first)
+        _wait_for_jobs_of(first, min_jobs=2)
         runs.append(
             _MockedChsProcess.start(
                 "concurrent", "node-3,node-4", tmp_path, second_data_home
@@ -500,6 +529,116 @@ class TestGpuNodeConflicts:
             second_data_home=shared_data_home,
         )
 
+    def test_cancelling_in_flight_run_leaves_disjoint_run_succeeding(
+        self, gpu_cluster, tmp_path
+    ):
+        first = _MockedChsProcess.start(
+            "to-cancel",
+            "node-1,node-2",
+            tmp_path,
+            tmp_path / "user-1",
+            extra_env={"CHS_MOCK_POD_SLEEP_SEC": "90"},
+        )
+        runs = [first]
+        try:
+            _wait_for_jobs_of(first, min_jobs=2)
+            second = _MockedChsProcess.start(
+                "survivor",
+                "node-3,node-4",
+                tmp_path,
+                tmp_path / "user-2",
+                extra_env={"CHS_MOCK_POD_SLEEP_SEC": "40"},
+            )
+            runs.append(second)
+            _wait_for_jobs_of(second, min_jobs=2)
+
+            first_id = first.recorded_run_id()
+            cancel_code, cancel_out = _run_chs(
+                gpu_cluster, ["cancel", first_id, "--auto-approve"]
+            )
+            assert cancel_code == 0, cancel_out
+            assert f"Successfully canceled CHS run '{first_id}'." in _flat(
+                cancel_out
+            )
+            _assert_run_left_nothing_behind("to-cancel")
+            assert _owned_by(
+                cluster_state.job_names(), second.run_id
+            ), "Expected survivor Jobs to remain active across cancellation."
+
+            boh, _ = second.assert_succeeded()
+            assert _tested_nodes(boh) == {"node-3", "node-4"}
+            first.process.wait(timeout=SUBPROCESS_TIMEOUT_SEC)
+            assert "Traceback" not in first.output(), first.output()
+            _assert_run_left_nothing_behind("to-cancel")
+        finally:
+            for run in runs:
+                run.kill_if_running()
+
+    def test_live_overlapping_run_is_rejected_while_first_succeeds(
+        self, gpu_cluster, tmp_path
+    ):
+        first = _MockedChsProcess.start(
+            "live-owner",
+            "node-1,node-2",
+            tmp_path,
+            tmp_path / "owner",
+            extra_env={"CHS_MOCK_POD_SLEEP_SEC": "35"},
+        )
+        runs = [first]
+        try:
+            _wait_for_jobs_of(first, min_jobs=2)
+            first_id = first.recorded_run_id()
+            second = _MockedChsProcess.start(
+                "live-blocked",
+                "node-1,node-2",
+                tmp_path,
+                tmp_path / "blocked",
+            )
+            runs.append(second)
+
+            second.process.wait(timeout=SUBPROCESS_TIMEOUT_SEC)
+            assert second.process.returncode != 0, second.output()
+            assert NO_NODES_ERROR in _flat(second.output())
+            assert _skip_counts_by_run(_flat(second.output())) == {
+                first_id: {2}
+            }, second.output()
+            _assert_run_left_nothing_behind("live-blocked")
+
+            boh, _ = first.assert_succeeded()
+            assert _tested_nodes(boh) == {"node-1", "node-2"}
+        finally:
+            for run in runs:
+                run.kill_if_running()
+
+    def test_burst_four_concurrent_runs_shared_data_home(
+        self, gpu_cluster, tmp_path
+    ):
+        shared_data_home = tmp_path / "burst-user"
+        nodes = ["node-1", "node-2", "node-3", "node-4"]
+        runs: list[_MockedChsProcess] = []
+        try:
+            for i, node in enumerate(nodes, start=1):
+                runs.append(
+                    _MockedChsProcess.start(
+                        f"burst-{i}", node, tmp_path, shared_data_home
+                    )
+                )
+            for run, expected_node in zip(runs, nodes, strict=True):
+                boh, _ = run.assert_succeeded()
+                assert _tested_nodes(boh) == {expected_node}
+            recorded = ChsAppData(
+                data_dir=str(shared_data_home / "chs")
+            ).get_all_runs()
+            recorded_ids = [r.get("run_id", "") for r in recorded.values()]
+            assert len(recorded_ids) == len(nodes), recorded_ids
+            for i in range(1, len(nodes) + 1):
+                assert any(
+                    rid.startswith(f"burst-{i}-") for rid in recorded_ids
+                ), f"Missing burst-{i}- run in {recorded_ids}"
+        finally:
+            for run in runs:
+                run.kill_if_running()
+
 
 @pytest.mark.tpu
 class TestTpuNodepoolConflicts:
@@ -633,3 +772,55 @@ class TestTpuDynamicSliceConflicts:
         _assert_no_nodes_left(exit_code, output, "slice-overlap")
         _assert_skipped_for_other_run(caplog.text, set(pool_nodes))
         assert cluster_state.slice_names() == {slice_name}
+
+
+@pytest.mark.tpu
+class TestTpuLiveParallelRuns:
+    """Live concurrent `chs run` processes targeting disjoint TPU pools."""
+
+    def test_live_parallel_tpu_runs_on_disjoint_nodepools(
+        self, tpu_healthy_pools_cluster, tmp_path
+    ):
+        node_map = resolve_node_mapping()
+        pool1, pool2 = "tpu-v7-pool-01", "tpu-v7-pool-02"
+        first = _MockedChsProcess.start(
+            "tpu-par-1",
+            pool1,
+            tmp_path,
+            tmp_path / "tpu-user-1",
+            config_path=TPU_HEALTHY_POOLS_CONFIG,
+            test=TPU_MULTI_HOST_TEST,
+            target_flag="--nodepools",
+            extra_env={"CHS_MOCK_POD_SLEEP_SEC": "30"},
+        )
+        runs = [first]
+        try:
+            _wait_for_jobs_of(first)
+            second = _MockedChsProcess.start(
+                "tpu-par-2",
+                pool2,
+                tmp_path,
+                tmp_path / "tpu-user-2",
+                config_path=TPU_HEALTHY_POOLS_CONFIG,
+                test=TPU_MULTI_HOST_TEST,
+                target_flag="--nodepools",
+                extra_env={"CHS_MOCK_POD_SLEEP_SEC": "10"},
+            )
+            runs.append(second)
+            _wait_for_jobs_of(second)
+            assert _owned_by(
+                cluster_state.job_names(), first.run_id
+            ), "Expected first TPU run Jobs to overlap with second run."
+
+            for run, pool in ((first, pool1), (second, pool2)):
+                boh_dict, boh_path = run.assert_succeeded()
+                assert _tested_nodes(boh_dict) == set(node_map[pool])
+                reports = boh_assertions.load_and_verify_reports(
+                    boh_path.parent, expect_pdf=True
+                )
+                assert reports.statuses == {
+                    n: NodeStatus.HEALTHY for n in node_map[pool]
+                }
+        finally:
+            for run in runs:
+                run.kill_if_running()

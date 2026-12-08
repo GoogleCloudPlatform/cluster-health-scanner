@@ -20,8 +20,12 @@ live run. Like real CHS Jobs, the seeded Jobs are attributed to their run
 by the instance label and pinned to nodes by hostname node affinity.
 """
 
+import contextlib
 import json
+import logging
 import subprocess
+
+logger = logging.getLogger(__name__)
 
 CHS_NAMESPACE = "chs"
 MANAGED_BY_LABEL = "app.kubernetes.io/managed-by"
@@ -29,6 +33,8 @@ INSTANCE_LABEL = "app.kubernetes.io/instance"
 COMPONENT_LABEL = "app.kubernetes.io/component"
 JOB_WAIT_TIMEOUT = "120s"
 SLICE_CRD = "slices.accelerator.gke.io"
+MIDRUN_BUSY_POD_LABEL = "chs-integration-stub=midrun-busy-pod"
+TPU_CHIP_IDS_ANNOTATION = "node.gke.io/tpu-chip-ids"
 
 
 def _kubectl(*args: str, input_str: str | None = None) -> str:
@@ -319,14 +325,164 @@ def pod_phases(job_name: str) -> list[str]:
     return out.split()
 
 
+@contextlib.contextmanager
+def external_busy_pod(
+    node: str,
+    resource_key: str,
+    name: str | None = None,
+    namespace: str = "default",
+):
+    """Creates a non-CHS pod requesting an accelerator on node until exit."""
+    pod_name = name or f"midrun-busy-{node}"
+    body_failed = False
+    try:
+        _apply(
+            {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": pod_name,
+                    "namespace": namespace,
+                    "labels": {"chs-integration-stub": "midrun-busy-pod"},
+                },
+                "spec": {
+                    "nodeName": node,
+                    "restartPolicy": "Never",
+                    "terminationGracePeriodSeconds": 0,
+                    "containers": [
+                        {
+                            "name": "workload",
+                            "image": "alpine:latest",
+                            "imagePullPolicy": "IfNotPresent",
+                            "command": ["sleep", "3600"],
+                            "resources": {
+                                "requests": {resource_key: "1"},
+                                "limits": {resource_key: "1"},
+                            },
+                        }
+                    ],
+                },
+            }
+        )
+        _kubectl(
+            "wait",
+            f"pod/{pod_name}",
+            "-n",
+            namespace,
+            "--for=condition=Ready",
+            f"--timeout={JOB_WAIT_TIMEOUT}",
+        )
+        yield pod_name
+    except BaseException:
+        body_failed = True
+        raise
+    finally:
+        res = subprocess.run(
+            [
+                "kubectl",
+                "delete",
+                "pod",
+                pod_name,
+                "-n",
+                namespace,
+                "--ignore-not-found",
+                "--wait=true",
+                "--timeout=60s",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            msg = (
+                f"Failed to delete {namespace}/{pod_name}: {res.stderr.strip()}"
+            )
+            if body_failed:
+                logger.warning(msg)
+            else:
+                raise RuntimeError(msg)
+
+
+@contextlib.contextmanager
+def tpu_chip_ids_annotated(node_chip_ids: dict[str, list[str]]):
+    """Temporarily sets node.gke.io/tpu-chip-ids annotations on Kind nodes."""
+    annotated: list[str] = []
+    body_failed = False
+    try:
+        for node, chip_ids in node_chip_ids.items():
+            _kubectl(
+                "annotate",
+                "node",
+                node,
+                f"{TPU_CHIP_IDS_ANNOTATION}={','.join(chip_ids)}",
+                "--overwrite",
+            )
+            annotated.append(node)
+        yield
+    except BaseException:
+        body_failed = True
+        raise
+    finally:
+        if annotated:
+            res = subprocess.run(
+                [
+                    "kubectl",
+                    "annotate",
+                    "node",
+                    *annotated,
+                    f"{TPU_CHIP_IDS_ANNOTATION}-",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                msg = (
+                    f"Failed to remove {TPU_CHIP_IDS_ANNOTATION} from "
+                    f"{annotated}: {res.stderr.strip()}"
+                )
+                if body_failed:
+                    logger.warning(msg)
+                else:
+                    raise RuntimeError(msg)
+
+
+def assert_run_left_nothing_behind(run_id: str) -> None:
+    """Asserts a run started with --run-id left no Jobs, Services or Secrets."""
+    assert namespace_exists()
+    exact_service = f"chs-{run_id}"
+    prefix = f"chs-{run_id}-"
+    leftovers = {
+        "Jobs": {n for n in job_names() if n.startswith(prefix)},
+        "Services": {
+            n
+            for n in service_names()
+            if n == exact_service or n.startswith(prefix)
+        },
+        "Secrets": {n for n in secret_names() if n.startswith(prefix)},
+    }
+    for kind, names in leftovers.items():
+        assert not names, f"Run {run_id} left {kind}: {names}"
+
+
 def reset_namespace() -> None:
     """Deletes every CHS Slice and every Job, Service and Secret in `chs`.
 
-    The namespace itself is kept because CHS never deletes it on run
-    paths; only its contents are cleared so each test starts from a clean
-    cluster. Jobs are deleted in the foreground so that a terminating Job
-    of a previous test cannot still target nodes in the next one.
+    Also removes any mid-run external busy pods and test-only chip-ID node
+    annotations while preserving blueprint-level busy pods created by
+    create_kind_cluster.py.
     """
+    _kubectl("annotate", "node", "--all", f"{TPU_CHIP_IDS_ANNOTATION}-")
+    _kubectl(
+        "delete",
+        "pods",
+        "-A",
+        "-l",
+        MIDRUN_BUSY_POD_LABEL,
+        "--ignore-not-found",
+        "--wait=true",
+        "--timeout=60s",
+    )
     if _slice_crd_exists():
         _kubectl(
             "delete",

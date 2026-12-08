@@ -22,6 +22,8 @@ cluster, which in-process runs cannot reproduce because the mocks, stdout
 redirection and signal handlers are process-wide.
 """
 
+import contextlib
+import os
 import sys
 
 from chs.cli import cli
@@ -40,7 +42,13 @@ def main(argv: list[str]) -> None:
     cluster_name = config.get("cluster_name", "chs-cluster")
     output_gen = RambleOutputGenerator(config_path_str)
 
-    with test_utils.mock_chs_environment(cluster_name, output_gen):
+    poll_env = os.environ.get("CHS_INTEGRATION_POLL_INTERVAL_SEC")
+    with contextlib.ExitStack() as stack:
+        if poll_env is not None:
+            stack.enter_context(test_utils.fast_poll_context(int(poll_env)))
+        stack.enter_context(
+            test_utils.mock_chs_environment(cluster_name, output_gen)
+        )
         cli(chs_args, prog_name="chs")
 
 

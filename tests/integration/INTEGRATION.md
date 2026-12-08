@@ -97,7 +97,13 @@ Because test parameters include the configuration file paths (e.g., `tpu/v6e/mul
 - `chs cancel <run_id>` deletes only that run's Jobs, Secrets and Service, even when another run's ID starts with `<run_id>-`;
 - the same rules hold for TPU nodepools, and a dynamic TPU Slice of another run covering a pool's partition blocks that pool.
 
-It provisions `configs/concurrency/gpu_a4x_four_nodes.yaml` (4 GPU nodes) and `tpu/tpu7x/multi_pool_2x2x2_2x2x4.yaml`:
+It provisions `configs/concurrency/gpu_a4x_four_nodes.yaml` (4 GPU nodes), `tpu/tpu7x/multi_pool_2x2x2_2x2x4.yaml`, and `configs/scenarios/tpu7x_two_healthy_pools.yaml`:
 ```bash
 pytest tests/integration/concurrency_test.py -s
 ```
+
+## Targeted Feature Suites
+
+- `timeouts_and_startup_test.py`: Rendered Job templates (`backoffLimitPerIndex: 0`, `timeout`, `stop-on-pod-failure`), single-host partial/full timeouts, whole-slice early stop + log preservation, `activeDeadlineSeconds` started vs unstarted classification, and startup failure reason codes (`IMAGE_PULL_FAILED`, `SLOW_STARTUP`, `NOT_SCHEDULED`, mid-run `NODE_BUSY`).
+- `boh_content_test.py`: Strict `BillOfHealth` proto parsing, software version metadata (`gke_version`, `jax_version`, `libtpu_version`), deterministic TPU hardware IDs and PDF grouping, per-node error/SDC attribution, missing metrics, JSON/HTML/PDF parity, and `--storage-path` local export.
+- `experimental_test.py`: `--experimental` propagation into `ramble.yaml` and stress Job manifests (`CHS_EXPERIMENTAL`), and non-stress safety.

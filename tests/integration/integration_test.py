@@ -12,8 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
+
+from chs.utils.app_data import ChsAppData
 from tests.integration.mocks.output_generator import RambleOutputGenerator
+from tests.integration.test_utils import boh_assertions
 from tests.integration.test_utils import integration_test_util as test_utils
+
+EXPECTED_STANDARD_DEADLINE_SEC = {"tpu": 2400, "gpu": 3600}
 
 
 def test_standard_suite(active_cluster):
@@ -34,3 +40,21 @@ def test_standard_suite(active_cluster):
             f"Integration validation failed for {cluster_config_path}:\n"
             f"{report.format_summary()}"
         )
+
+        run_id = test_utils.extract_run_id(f"{stdout}\n{stderr}")
+        if exit_code == 0:
+            assert (
+                run_id
+            ), f"Missing Run ID in successful run:\n{stdout}\n{stderr}"
+            ws_dir = test_utils.get_workspace_dir(run_id)
+            assert ws_dir, f"Workspace missing for run {run_id}"
+            ws_path = Path(ws_dir)
+            is_tpu = cluster_config_path.startswith("tpu/")
+            boh_assertions.load_and_verify_reports(ws_path, expect_pdf=is_tpu)
+
+            run_entry = ChsAppData().get_run(ws_path.name) or {}
+            accel = "tpu" if is_tpu else "gpu"
+            assert (
+                run_entry.get("deadline")
+                == EXPECTED_STANDARD_DEADLINE_SEC[accel]
+            )

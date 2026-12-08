@@ -357,8 +357,14 @@ def cleanup_nodes() -> None:
         "kind.x-k8s.io/",
     )
 
-    # Batch uncordon all nodes in a single command
+    # Batch uncordon all nodes and strip test-only chip-ID annotations
     run(["kubectl", "uncordon"] + worker_nodes, check=False)
+    run(
+        ["kubectl", "annotate", "node"]
+        + worker_nodes
+        + ["node.gke.io/tpu-chip-ids-"],
+        check=False,
+    )
 
     # Fetch all node metadata in a single JSON request
     res = run(["kubectl", "get", "nodes", "-o", "json"], check=False)
@@ -398,7 +404,7 @@ def cleanup_nodes() -> None:
             "pods",
             "-A",
             "-l",
-            "chs-integration-stub=busy-pod",
+            "chs-integration-stub in (busy-pod,midrun-busy-pod)",
             "--ignore-not-found",
         ],
         check=False,

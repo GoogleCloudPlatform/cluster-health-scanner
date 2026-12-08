@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import glob
 import os
 from pathlib import Path
 import pytest
-import glob
+from chs.utils.app_data import ChsAppData
 from tests.integration.create_kind_cluster import delete_kind_cluster
 from tests.integration.test_utils import chs_cluster_state
 from tests.integration.test_utils import integration_test_util as test_utils
@@ -23,6 +24,10 @@ from tests.integration.test_utils import integration_test_util as test_utils
 CONFIGS_DIR = os.path.join(os.path.dirname(__file__), "configs")
 KEEP_CLUSTER_ENV_VAR = "CHS_INTEGRATION_KEEP_CLUSTER"
 DEFAULT_KUBECONFIG = Path.home() / ".kube" / "chs-integration-kind.yaml"
+DEFAULT_MOCK_STORAGE_CONFIG = {
+    "type": "gcs",
+    "gcs": {"bucket_name": "mock-integration-bucket"},
+}
 
 _created_clusters = set()
 
@@ -71,6 +76,21 @@ def active_cluster(request):
     config_data = test_utils.provision_kind_cluster(config_path_str)
     _created_clusters.add(config_data.get("cluster_name", "chs-cluster"))
     yield config_data
+
+
+@pytest.fixture(autouse=True)
+def _isolate_app_data(tmp_path_factory, monkeypatch):
+    """Isolates ChsAppData per test with hermetic mock GCS storage."""
+    xdg_home = tmp_path_factory.mktemp("chs-xdg")
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_home))
+    ChsAppData().set_storage_config(DEFAULT_MOCK_STORAGE_CONFIG)
+
+
+@pytest.fixture(autouse=True)
+def _fast_poll(monkeypatch):
+    """Uses 1s job polling across in-process and subprocess integration runs."""
+    test_utils.use_fast_poll(monkeypatch)
+    monkeypatch.setenv("CHS_INTEGRATION_POLL_INTERVAL_SEC", "1")
 
 
 @pytest.fixture(autouse=True)
