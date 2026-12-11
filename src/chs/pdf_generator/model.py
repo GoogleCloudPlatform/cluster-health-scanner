@@ -100,9 +100,27 @@ class Section:
 
 
 @dataclasses.dataclass(frozen=True)
+class DetailTable:
+    """A table a test adds to the PDF."""
+
+    title: str
+    columns: list[str]
+    rows: list[list[str]]
+
+
+@dataclasses.dataclass(frozen=True)
+class TestDetails:
+    """One test's own tables, on a page after the results."""
+
+    test: str
+    tables: list[DetailTable]
+
+
+@dataclasses.dataclass(frozen=True)
 class Report:
     title: str  # "<machine_type> Bill of Health"
     run_info: list[tuple[str, str]]  # key/value strip
     tests: list[TestRow]
     sections: list[Section]
     id_footer: str  # one-line ID derivation text for the page footer
+    details: list[TestDetails] = dataclasses.field(default_factory=list)

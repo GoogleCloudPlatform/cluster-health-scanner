@@ -45,6 +45,7 @@ _CHART_COLUMNS = ((4, 16), (2, 40))  # (charts per row, most bars per chart)
 _STRIP_LABEL = Style("bold", 7, layout.MUTED)
 _FOOTER = Style("regular", 7, layout.MUTED)
 _MAX_POINTS = 12  # Lines per host-table cell.
+_SHORT_COLUMN_MAX = 90  # Detail-table columns this narrow never wrap.
 
 
 def render(report: model.Report, path: str) -> None:
@@ -472,11 +473,42 @@ def _section(
     return flowables
 
 
+def _detail_table(table: model.DetailTable) -> Table:
+    """Columns weighted by their longest text; short ones stay one line."""
+    columns = []
+    for i, title in enumerate(table.columns):
+        values = [row[i] for row in table.rows]
+        longest = max([len(title)] + [len(v) for v in values])
+        one_line = _single_line_width(title, values, "regular")
+        columns.append(
+            Column(
+                title,
+                min(max(longest / 12, 0.6), 4),
+                min_width=one_line if one_line <= _SHORT_COLUMN_MAX else 0,
+            )
+        )
+    return Table(columns, table.rows)
+
+
+def _details(details: model.TestDetails) -> list[layout.Flowable]:
+    tables = [t for t in details.tables if t.columns and t.rows]
+    if not tables:
+        return []
+    flowables = [_title(f"{details.test} — Details")]
+    for table in tables:
+        flowables += [_heading(table.title), _detail_table(table)]
+    return flowables
+
+
 def _flowables(report: model.Report) -> list:
     colors = _test_colors(report)
     flowables = _overview(report, colors)
     for section in report.sections:
         flowables += [layout.PAGE_BREAK, *_section(section, colors)]
+    for details in report.details:
+        page = _details(details)
+        if page:
+            flowables += [layout.PAGE_BREAK, *page]
     return flowables
 
 

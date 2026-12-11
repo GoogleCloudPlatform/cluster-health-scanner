@@ -144,6 +144,80 @@ class TestPdfBillOfHealth(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp_path, ignore_errors=True)
 
+    def test_only_tests_that_opt_in_add_a_details_page(self):
+        """tpu-maxtext adds its HTML tables on a page; others add none."""
+        boh = _new_boh(machine_type="tpu7x-standard-4t")
+        gemm = _add_result(boh, "tpu-gemm", ["node-a"], test_level="check")
+        _add_gte_metric(
+            gemm,
+            "Throughput",
+            1000.0,
+            950.0,
+            unit="TFLOP/s/device",
+            criteria_name="throughput",
+        )
+        maxtext = _add_result(
+            boh, "tpu-maxtext", ["node-a"], test_level="train"
+        )
+        for key, value, context in (
+            ("Step Time", 4.1224, "node-a,qwen3-vl-4b"),
+            ("Baseline Step Time", 4.153, "node-a,qwen3-vl-4b"),
+            ("Slower Than Baseline", -0.74, "node-a,qwen3-vl-4b"),
+            ("Model Status", "ok", "node-a,qwen3-vl-4b"),
+            ("Verdict", "PASS", "node-a"),
+        ):
+            metric = maxtext.metrics.add(key=key)
+            if isinstance(value, str):
+                metric.value.string_value = value
+            else:
+                metric.value.number_value = value
+            metric.metadata.fields["context"].string_value = context
+
+        (details,) = builder.build_report(boh, {}, []).details
+
+        self.assertEqual(details.test, "tpu-maxtext (train)")
+        self.assertEqual(
+            [t.title for t in details.tables],
+            ["Verdict per Host", "MaxText Models"],
+        )
+        verdicts, models = details.tables
+        self.assertEqual(
+            verdicts.rows[0][verdicts.columns.index("Verdict")], "PASS"
+        )
+        row = models.rows[0]
+        self.assertEqual(row[models.columns.index("Model")], "qwen3-vl-4b")
+        self.assertEqual(row[models.columns.index("Step Time (s)")], "4.1224")
+        self.assertEqual(row[models.columns.index("Baseline (s)")], "4.1530")
+        self.assertEqual(row[models.columns.index("Slower (%)")], "-0.7")
+        _, text = _render_and_validate(self.tmp_path, boh)
+        if text:
+            self.assertIn("tpu-maxtext (train) — Details", text)
+            self.assertIn("MaxText Models", text)
+            self.assertNotIn("tpu-gemm (check) — Details", text)
+
+    def test_details_page_leaves_out_empty_tables(self):
+        """A host that ran no model has a verdict row and no model rows."""
+        boh = _new_boh(machine_type="tpu7x-standard-4t")
+        maxtext = _add_result(
+            boh, "tpu-maxtext", ["node-a"], test_level="train"
+        )
+        metric = maxtext.metrics.add(key="Diagnosis")
+        metric.value.string_value = "MaxText venv lacks the pinned versions"
+        metric.metadata.fields["context"].string_value = "node-a"
+
+        (details,) = builder.build_report(boh, {}, []).details
+
+        self.assertEqual([len(t.rows) for t in details.tables], [1, 0])
+        no_columns = model.DetailTable(title="Empty", columns=[], rows=[])
+        self.assertEqual(
+            report._details(model.TestDetails(test="x", tables=[no_columns])),
+            [],
+        )
+        _, text = _render_and_validate(self.tmp_path, boh)
+        if text:
+            self.assertIn("Verdict per Host", text)
+            self.assertNotIn("MaxText Models", text)
+
     def test_hardware_ids_deterministic_and_scope_separated(self):
         ids_a = AcceleratorIds({"tpu-1": ["c1", "c0"], "tpu-2": ["c2"]})
         ids_b = AcceleratorIds({"tpu-1": ["c0", "c1"], "tpu-2": ["c2"]})

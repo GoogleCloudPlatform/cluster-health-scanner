@@ -359,7 +359,37 @@ class _Builder:
             tests=[self._test_row(key) for key in self._tests],
             sections=sections,
             id_footer=hardware_ids_lib.ID_FOOTER,
+            details=self._details(),
         )
+
+    def _details(self) -> list[model.TestDetails]:
+        results = collections.defaultdict(list)
+        for r in self._boh.test_results:
+            results[self._test_key(r)].append(r)
+        details = []
+        for key in self._tests:
+            plugin = self._pm.get_plugin(key[0])
+            get_tables = getattr(plugin, "get_pdf_tables", None)
+            tables = get_tables(results[key]) if get_tables else []
+            if not tables:
+                continue
+            details.append(
+                model.TestDetails(
+                    test=metrics.display(key),
+                    tables=[
+                        model.DetailTable(
+                            title=t.title,
+                            columns=[c.label for c in t.headers],
+                            rows=[
+                                [str(row.get(c.key, "-")) for c in t.headers]
+                                for row in t.rows
+                            ],
+                        )
+                        for t in tables
+                    ],
+                )
+            )
+        return details
 
     def _title(self) -> str:
         return self._machine

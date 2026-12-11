@@ -1,0 +1,6 @@
+# MaxText for tpu-maxtext, installed in its own venv in the CHS image.
+# Keep equal to src/chs/tests/tpu-maxtext/core/pin.json; a unit test checks it.
+maxtext[tpu]==0.2.7
+jax==0.12.0.1
+jaxlib==0.12.0.1
+libtpu==0.0.51

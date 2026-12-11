@@ -42,3 +42,4 @@ jobs:
           scan-args: |-
             --lockfile=requirements.txt
             --lockfile=requirements-system.txt
+            --lockfile=requirements-maxtext.txt

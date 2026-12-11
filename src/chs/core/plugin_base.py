@@ -110,6 +110,12 @@ class TestPlugin(ABC):
         """Maps metric names (raw or aliased) to canonical display units."""
         return {}
 
+    def get_pdf_tables(
+        self, test_results: list[pb.TestResult]
+    ) -> list[TableDataModel]:
+        del test_results
+        return []
+
     def get_report_metric(self) -> str | None:
         """Returns the metric the PDF shows per host when no threshold applies.
 

@@ -25,6 +25,20 @@ COPY requirements-system.txt /tmp/requirements-system.txt
 RUN python3 -m pip install --no-cache-dir --require-hashes -r /tmp/requirements-system.txt \
     && rm /tmp/requirements-system.txt
 
+# MaxText (tpu-maxtext) needs newer JAX and libtpu than TPUMS: own venv, amd64
+# only, as TPU hosts are x86_64. Bundled wheels and sources that scanners flag
+# are removed; nothing imports them.
+COPY requirements-maxtext.txt /tmp/requirements-maxtext.txt
+RUN arch="${TARGETARCH:-$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')}" \
+    && if [ "$arch" = "amd64" ]; then \
+        python3 -m venv --without-pip /opt/maxtext-venv \
+        && python3 -m pip --python /opt/maxtext-venv/bin/python install --no-cache-dir --require-hashes -r /tmp/requirements-maxtext.txt \
+        && python3 -m pip --python /opt/maxtext-venv/bin/python check \
+        && rm -rf /opt/maxtext-venv/lib/python*/site-packages/flaxlib_src \
+            /opt/maxtext-venv/lib/python*/site-packages/virtualenv/seed/wheels/embed/*.whl; \
+    fi \
+    && rm /tmp/requirements-maxtext.txt
+
 ENV HOME=/workspace
 # Route Ramble's caches and repos into the CHS data directory
 ENV RAMBLE_USER_DIR=/workspace/.local/share/chs/.ramble
