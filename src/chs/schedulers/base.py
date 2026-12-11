@@ -15,6 +15,8 @@
 """Base scheduler module."""
 
 import abc
+from collections import defaultdict
+from collections.abc import Iterable
 import dataclasses
 import json
 import os
@@ -23,6 +25,7 @@ import logging
 from google.auth.exceptions import GoogleAuthError
 from chs.exceptions import ChsSchedulerException
 from chs.utils import gcp
+from chs.utils.formatting import format_names
 from chs.utils.lifecycle import JobState, ReasonCode
 
 logger = logging.getLogger(__name__)
@@ -55,8 +58,9 @@ class BaseScheduler(abc.ABC):
         self.project_id: str | None = None  # Set by detect_nodes_hardware
         self.partially_busy_slices: dict[str, list[str]] = {}
         self.require_whole_slices: bool = False
-        # Node -> skip reason, for the error when no node remains.
+        # Node -> skip reason, and nodepool -> (skip reason, skipped nodes).
         self.node_skip_reasons: dict[str, str] = {}
+        self.skipped_nodepools: dict[str, tuple[str, list[str]]] = {}
 
     def _resolve_project_id(self, _node: str | None = None) -> str:
         """Resolves the GCP project ID from Application Default Credentials."""
@@ -269,19 +273,81 @@ class BaseScheduler(abc.ABC):
         except Exception as e:
             logger.debug("Failed to resolve nodes for inventory: %s", e)
             return
-        for filename, collect in (
-            (HARDWARE_IDS_FILENAME, self.get_accelerator_ids),
-            (HOST_METADATA_FILENAME, self.get_host_metadata),
-            (TPU_SLICES_FILENAME, self.get_tpu_slices_tested),
+        metadata_nodes = list(
+            dict.fromkeys(
+                [
+                    *target_nodes,
+                    *self.node_skip_reasons,
+                    *(
+                        n
+                        for _, pool_nodes in self.skipped_nodepools.values()
+                        for n in pool_nodes
+                    ),
+                ]
+            )
+        )
+        for filename, collect, collect_nodes in (
+            (HARDWARE_IDS_FILENAME, self.get_accelerator_ids, metadata_nodes),
+            (HOST_METADATA_FILENAME, self.get_host_metadata, metadata_nodes),
+            (TPU_SLICES_FILENAME, self.get_tpu_slices_tested, target_nodes),
         ):
             try:
-                data = collect(target_nodes)
+                data = collect(collect_nodes)
                 if not data:
                     continue
                 with open(os.path.join(workspace_dir, filename), "w") as f:
                     json.dump(data, f)
             except Exception as e:
                 logger.debug("Failed to record %s: %s", filename, e)
+
+    def record_skipped_nodes(self, nodes: Iterable[str], reason: str) -> None:
+        """Records a skip reason for each node."""
+        for node in nodes:
+            self.node_skip_reasons[node] = reason
+
+    def record_skipped_nodepool(
+        self, pool: str, reason: str, nodes: Iterable[str] = ()
+    ) -> None:
+        """Records a skipped nodepool along with its member nodes."""
+        self.skipped_nodepools[pool] = (reason, sorted(set(nodes)))
+
+    def format_skipped_summary(self) -> str:
+        """Formats skipped nodepools and reason-grouped skipped nodes."""
+        skipped = self.get_skipped_resources()
+        if not skipped:
+            return ""
+        parts = [
+            f"Skipped nodepool '{pool}': {info['reason']}"
+            for pool, info in skipped["nodepools"].items()
+        ]
+        by_reason: dict[str, list[str]] = defaultdict(list)
+        for node, reason in skipped["nodes"].items():
+            by_reason[reason].append(node)
+        for reason, nodes in by_reason.items():
+            if len(nodes) == 1:
+                parts.append(f"Skipped node '{nodes[0]}': {reason}")
+            else:
+                parts.append(
+                    f"Skipped {len(nodes)} nodes "
+                    f"({format_names(nodes, max_display=3)}): {reason}"
+                )
+        return f" {' '.join(parts)}"
+
+    def get_skipped_resources(self) -> dict[str, Any]:
+        """Returns deduplicated skipped nodepools and nodes, or {} if none."""
+        covered: set[str] = set()
+        nodepools: dict[str, dict[str, Any]] = {}
+        for pool, (reason, nodes) in sorted(self.skipped_nodepools.items()):
+            covered.update(nodes)
+            nodepools[pool] = {"reason": reason, "nodes": list(nodes)}
+        nodes = {
+            node: reason
+            for node, reason in sorted(self.node_skip_reasons.items())
+            if node not in covered
+        }
+        if not nodepools and not nodes:
+            return {}
+        return {"nodepools": nodepools, "nodes": nodes}
 
     @abc.abstractmethod
     def resolve_raw_nodes(self) -> list[str]:

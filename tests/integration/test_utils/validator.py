@@ -730,6 +730,17 @@ def _scope_results(results: List[CheckResult], scope: str) -> List[CheckResult]:
     ]
 
 
+def _is_skipped_result(entry: dict) -> bool:
+    for k in ("status", "result_status", "resultStatus"):
+        if k in entry and entry[k] is not None:
+            return str(entry[k]).upper() in {
+                "SKIPPED",
+                "RESULT_STATUS_SKIPPED",
+                "6",
+            }
+    return False
+
+
 def _make_nodepool_skipped_result(nodepool: str, test_name: str) -> CheckResult:
     return CheckResult(
         check_name=f"nodepool_skipped[{nodepool}:{test_name}]",
@@ -1049,10 +1060,14 @@ class IntegrationValidator:
             target_test_name = scenario.get("test") or ""
             target_level = scenario.get("test_level")
 
+            expect_skipped = (scenario.get("outcome") or "").upper() == (
+                "SKIPPED"
+            )
             test_entries = [
                 r
                 for r in (boh_results if isinstance(boh_results, list) else [])
                 if isinstance(r, dict)
+                and (expect_skipped or not _is_skipped_result(r))
                 and (r.get("test_name") or r.get("test")) == target_test_name
                 and (
                     target_level is None or _entry_test_level(r) == target_level
@@ -1211,6 +1226,8 @@ class IntegrationValidator:
                             actual=r,
                         )
                     )
+                    continue
+                if _is_skipped_result(r):
                     continue
                 raw_st = None
                 for k in ("status", "result_status", "resultStatus"):

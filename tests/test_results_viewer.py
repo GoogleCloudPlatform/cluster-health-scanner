@@ -330,6 +330,114 @@ class TestResultsViewer(unittest.TestCase):
         output = self._render_locations(200, boh_html_uri=html_path)
         self.assertIn(html_path, output)
 
+    def test_show_summary_counts_skipped_nodes(self):
+        """Skipped nodes fold into the total node count."""
+        data = {
+            "report_id": "run-skip",
+            "chs_version": "1.0.0",
+            "test_results": [
+                {
+                    "test_name": "tpu-info",
+                    "test_level": "local",
+                    "result_status": "RESULT_STATUS_SUCCESS",
+                    "target_resources": [{"node_name": "tested-1"}],
+                    "metrics": [{"key": "JAX Devices", "value": 8.0}],
+                },
+                {
+                    "test_name": "tpu-info",
+                    "test_level": "local",
+                    "result_status": "RESULT_STATUS_SKIPPED",
+                    "target_resources": [
+                        {"node_name": "np-n1"},
+                        {"node_name": "np-n2"},
+                    ],
+                    "metadata": {
+                        "nodepool": "pool-[a]",
+                        "reason": "Incomplete slice [2/4]",
+                    },
+                },
+                *[
+                    {
+                        "test_name": "tpu-info",
+                        "test_level": "local",
+                        "result_status": "RESULT_STATUS_SKIPPED",
+                        "target_resources": [{"node_name": f"cordoned-{i}"}],
+                        "metadata": {"reason": "Node cordoned [unschedulable]"},
+                    }
+                    for i in range(5)
+                ],
+            ],
+        }
+        path = os.path.join(self.test_dir.name, "skipped_boh.json")
+        with open(path, "w") as f:
+            json.dump(data, f)
+
+        viewer = ResultsViewer(path)
+        buf = io.StringIO()
+        viewer.console = Console(file=buf, width=200)
+        viewer.show_summary_and_details()
+        output = buf.getvalue()
+
+        self.assertIn("Nodes under test: 8 nodes (1 tested, 7 skipped)", output)
+
+    def test_show_details_prints_skipped_nodes_and_filters_by_resource(self):
+        """show_details prints SKIPPED reasons and filters by resource."""
+        data = {
+            "report_id": "run-skip-details",
+            "chs_version": "1.0.0",
+            "test_results": [
+                {
+                    "test_name": "tpu-info",
+                    "test_level": "local",
+                    "result_status": "RESULT_STATUS_SKIPPED",
+                    "target_resources": [{"node_name": "empty-pool"}],
+                    "metadata": {
+                        "nodepool": "empty-pool",
+                        "reason": "Wrong machine type",
+                    },
+                },
+                {
+                    "test_name": "tpu-info",
+                    "test_level": "local",
+                    "result_status": "RESULT_STATUS_SKIPPED",
+                    "target_resources": [{"node_name": "cordoned-0"}],
+                    "metadata": {"reason": "Node cordoned [unschedulable]"},
+                },
+            ],
+        }
+        path = os.path.join(self.test_dir.name, "skip_details_boh.json")
+        with open(path, "w") as f:
+            json.dump(data, f)
+
+        viewer = ResultsViewer(path)
+        buf = io.StringIO()
+        viewer.console = Console(file=buf, width=200)
+        viewer.show_details(resources=["cordoned-0"])
+        output = buf.getvalue()
+
+        self.assertIn(
+            "SKIPPED • cordoned-0 (Node cordoned [unschedulable])", output
+        )
+        self.assertNotIn("empty-pool", output)
+
+        # --resources must not match free-text words inside skip reasons.
+        buf = io.StringIO()
+        viewer.console = Console(file=buf, width=200)
+        viewer.show_details(resources=["unschedulable"])
+        self.assertIn("No matching results found.", buf.getvalue())
+
+        # --tests filters skipped entries by test name.
+        buf = io.StringIO()
+        viewer.console = Console(file=buf, width=200)
+        viewer.show_details(tests=["tpu-info"])
+        self.assertIn("SKIPPED • cordoned-0", buf.getvalue())
+        self.assertIn("SKIPPED • nodepool: empty-pool", buf.getvalue())
+
+        buf = io.StringIO()
+        viewer.console = Console(file=buf, width=200)
+        viewer.show_details(tests=["other-test"])
+        self.assertIn("No matching results found.", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

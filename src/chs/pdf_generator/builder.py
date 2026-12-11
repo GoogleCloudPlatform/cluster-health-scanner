@@ -162,8 +162,17 @@ def populate_system_entities(
                 entity.sub_entities, node, ids, host_meta, instance_ids
             )
 
-    tested = {t.node_name for r in boh.test_results for t in r.target_resources}
-    ungrouped = (tested | ids.nodes | set(host_meta)) - grouped
+    skipped_nodes = set(report_data.skipped_entities(boh))
+    tested = {
+        t.node_name
+        for r in report_data.executed_results(boh)
+        for t in r.target_resources
+    }
+    ungrouped = (
+        (tested | ids.nodes | set(host_meta))
+        - grouped
+        - (skipped_nodes - tested)
+    )
     for node in _sorted_nodes(ids, ungrouped):
         _add_host_entity(
             boh.system_info.entities, node, ids, host_meta, instance_ids
@@ -206,11 +215,14 @@ class _Builder:
             h.node: h
             for h in report_data.node_health(boh, self._pm, self._tiering)
         }
-        keys = [self._test_key(r) for r in boh.test_results]
-        self._tests = list(dict.fromkeys(keys))
+        self._non_skipped = report_data.executed_results(boh)
+        keys = [self._test_key(r) for r in self._non_skipped]
+        self._tests = list(
+            dict.fromkeys(keys or [self._test_key(r) for r in boh.test_results])
+        )
         self._multi_host = {
             k
-            for k, r in zip(keys, boh.test_results)
+            for k, r in zip(keys, self._non_skipped)
             if len(r.target_resources) > 1
         }
         self._pairwise = {
@@ -248,11 +260,8 @@ class _Builder:
             self._pool_col_label,
         ) = self._detect_scheduler(tpu_slices)
 
-        tested = {
-            t.node_name for r in boh.test_results for t in r.target_resources
-        }
         self._unclaimed = (
-            tested | self._ids.nodes | set(self._host_meta)
+            set(self._health) | self._ids.nodes | set(self._host_meta)
         ) - claimed
 
     def _detect_scheduler(self, tpu_slices) -> tuple[str, str, str]:
@@ -271,7 +280,16 @@ class _Builder:
 
     def _pool_of(self, node: str) -> str:
         meta = self._host_meta.get(node, {})
-        return meta.get("nodepool") or meta.get("partition") or ""
+        if pool := meta.get("nodepool") or meta.get("partition"):
+            return pool
+        if not report_data.is_nodepool_placeholder(node):
+            health = self._health.get(node)
+            for t in health.tests if health else ():
+                if t.outcome == report_data.TestOutcome.SKIPPED:
+                    fields = t.result.metadata.fields
+                    if "nodepool" in fields and fields["nodepool"].string_value:
+                        return fields["nodepool"].string_value
+        return ""
 
     def _pool_list(self, nodes) -> list[str]:
         return sorted({p for n in nodes if (p := self._pool_of(n))})
@@ -284,7 +302,10 @@ class _Builder:
         return f"{shown} (+{len(pools) - (limit - 1)} more)"
 
     def _test_key(self, result: pb.TestResult) -> TestKey:
-        return self._pm.resolve_test_name(result.test_name), result.test_level
+        return (
+            self._pm.resolve_test_name(result.test_name) or result.test_name,
+            result.test_level,
+        )
 
     def _primary_groups(self) -> list[tuple]:
         """Returns [(title, id_label, topology, nodes, scope), ...]."""
@@ -333,7 +354,7 @@ class _Builder:
                 owner[node] = g_idx
 
         intra_ids: list[set[int]] = [set() for _ in ordered_groups]
-        for r in self._boh.test_results:
+        for r in self._non_skipped:
             targets = [t.node_name for t in r.target_resources if t.node_name]
             sec_owners = {owner[n] for n in targets if n in owner}
             if len(sec_owners) == 1:
@@ -364,7 +385,7 @@ class _Builder:
 
     def _details(self) -> list[model.TestDetails]:
         results = collections.defaultdict(list)
-        for r in self._boh.test_results:
+        for r in self._non_skipped:
             results[self._test_key(r)].append(r)
         details = []
         for key in self._tests:
@@ -401,7 +422,25 @@ class _Builder:
             if boh.HasField("created_at")
             else hardware_ids_lib.UNAVAILABLE
         )
-        total_hosts = len({r.name for s in sections for r in s.hosts})
+        all_entities = {r.name for s in sections for r in s.hosts}
+        skipped_entities = {
+            name
+            for name in all_entities
+            if (h := self._health.get(name))
+            and report_data.is_skipped_health(h)
+        }
+        skipped_pools = sum(
+            1
+            for name in skipped_entities
+            if report_data.is_nodepool_placeholder(name)
+        )
+        skipped_hosts = len(skipped_entities) - skipped_pools
+        tested_hosts = sum(
+            1
+            for name in all_entities - skipped_entities
+            if not report_data.is_nodepool_placeholder(name)
+        )
+        total_hosts = tested_hosts + skipped_hosts
         info = [
             ("Run ID", self._summary.run_id or boh.report_id),
             ("Machine type", self._machine or hardware_ids_lib.UNAVAILABLE),
@@ -409,6 +448,9 @@ class _Builder:
             ("Execution time", created),
             ("Hosts", str(total_hosts)),
         ]
+        if skipped_hosts:
+            info.append(("Tested hosts", str(tested_hosts)))
+            info.append(("Skipped hosts", str(skipped_hosts)))
         if self._scheduler:
             info.append(("Scheduler", self._scheduler))
         fields = boh.system_info.metadata.fields

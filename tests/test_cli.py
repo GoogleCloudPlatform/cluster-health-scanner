@@ -43,7 +43,7 @@ from chs.cli import background_cleanup
 from chs.cli import list_formatting
 from chs.protos import bill_of_health_pb2 as pb
 from chs.ramble_manager import RambleManager
-from chs.schedulers.base import TpuSliceSummary
+from chs.schedulers.base import BaseScheduler, TpuSliceSummary
 from chs.utils.k8s_client import KubeError
 from chs.utils.tests import TestsMap as _TestsMap
 
@@ -166,6 +166,14 @@ class TestCli(unittest.TestCase):
         self.mock_scheduler.partitions_arg = None
         self.mock_scheduler.require_whole_slices = False
         self.mock_scheduler.partially_busy_slices = {}
+        self.mock_scheduler.node_skip_reasons = {}
+        self.mock_scheduler.skipped_nodepools = {}
+        self.mock_scheduler.get_skipped_resources.side_effect = lambda: (
+            BaseScheduler.get_skipped_resources(self.mock_scheduler)
+        )
+        self.mock_scheduler.format_skipped_summary.side_effect = lambda: (
+            BaseScheduler.format_skipped_summary(self.mock_scheduler)
+        )
         self.mock_scheduler.get_tpu_slice_summary.return_value = None
         self.mock_scheduler.get_nodes_under_test.return_value = ["node1"]
         self.mock_scheduler.find_runs_targeting_nodes.return_value = {}
@@ -541,10 +549,9 @@ class TestCli(unittest.TestCase):
                 lambda tests=None, *args, **kwargs: tests
             )
             s.setup_scheduler_resources.side_effect = (
-                lambda workspace_config_dir=None,
-                tests=None,
-                *args,
-                **kwargs: tests
+                lambda workspace_config_dir=None, tests=None, *args, **kwargs: (
+                    tests
+                )
             )
             mock_manager.attach_mock(s, "scheduler")
             return s
@@ -1946,6 +1953,7 @@ class TestCli(unittest.TestCase):
             pool: "4x4x4" for pool in idle_pools
         }
         scheduler.get_idle_tpu_nodepools.return_value = set(idle_pools)
+        scheduler.get_skipped_resources.return_value = {}
         self.mock_rm_instance.execute_experiments.return_value = ["job1"]
         with mock.patch("chs.cli.logger.warning") as mock_warning:
             cli.run_action(
@@ -2464,8 +2472,7 @@ class TestCli(unittest.TestCase):
             )
             self.assertNotEqual(result.exit_code, 0)
             self.assertIn(
-                "Storage validation failed: GCS bucket name cannot be "
-                "empty.",
+                "Storage validation failed: GCS bucket name cannot be empty.",
                 result.output,
             )
 
@@ -2722,11 +2729,14 @@ class TestCli(unittest.TestCase):
         rm.export_logs_dir = None
         rm.has_bill_of_health.return_value = False
         mock_export.side_effect = lambda _: calls.append("export")
-        rm.archive.side_effect = lambda: calls.append("archive") or (
-            None,
-            None,
-            None,
-            False,
+        rm.archive.side_effect = lambda: (
+            calls.append("archive")
+            or (
+                None,
+                None,
+                None,
+                False,
+            )
         )
         with mock.patch(
             "chs.cli.StorageProviderFactory.get_provider_for_run",
@@ -3273,7 +3283,7 @@ class TestCli(unittest.TestCase):
     def test_cancel_action_kube_error_raises_cancellation_exception(self):
         """Test cancel_action wraps a Kubernetes API error of any step."""
         err = KubeError(
-            "Error from server (Forbidden): jobs.batch is " "forbidden",
+            "Error from server (Forbidden): jobs.batch is forbidden",
             status=403,
         )
         for cancel, step in (
@@ -4699,8 +4709,8 @@ class TestInterruptOnTerminationSignals(unittest.TestCase):
     def test_sigterm_cleans_up_like_ctrl_c(self, _mock_console_cls):
         """Test SIGTERM runs the cleanup and a second SIGTERM can't stop it."""
         mock_scheduler = mock.Mock()
-        mock_scheduler.cancel_run.side_effect = lambda run_id: (
-            os.kill(os.getpid(), signal.SIGTERM)
+        mock_scheduler.cancel_run.side_effect = lambda run_id: os.kill(
+            os.getpid(), signal.SIGTERM
         )
 
         with self.assertRaises(KeyboardInterrupt):
@@ -4800,6 +4810,92 @@ class TestInterruptOnTerminationSignals(unittest.TestCase):
             cli._discard_output_after_hangup()
 
         mock_close.assert_not_called()
+
+
+class TestSkippedResourceCliIntegration(unittest.TestCase):
+    """Tests for 0-node skip summary and runs.json persistence."""
+
+    def test_format_skipped_summary_groups_nodes_and_deduplicates_pools(self):
+        scheduler = mock.Mock()
+        scheduler.get_skipped_resources.side_effect = lambda: (
+            BaseScheduler.get_skipped_resources(scheduler)
+        )
+        scheduler.skipped_nodepools = {
+            "pool-a": (
+                "Skipping nodepool 'pool-a' because the 4x4x4 "
+                "topology is currently unhealthy.",
+                ["p1", "p2"],
+            )
+        }
+        scheduler.node_skip_reasons = {
+            "p1": "Node is NotReady.",
+            "n1": "Node is NotReady.",
+            "n2": "Node is NotReady.",
+            "n3": "Node is NotReady.",
+            "n4": "Node is NotReady.",
+            "n5": "Targeted by CHS run 'run-9'.",
+        }
+
+        summary = BaseScheduler.format_skipped_summary(scheduler)
+        self.assertIn("Skipped nodepool 'pool-a':", summary)
+        self.assertIn(
+            "Skipped 4 nodes (n1, n2, n3 and 1 other): Node is NotReady.",
+            summary,
+        )
+        self.assertIn(
+            "Skipped node 'n5': Targeted by CHS run 'run-9'.", summary
+        )
+        self.assertNotIn("p1", summary)
+
+    def test_run_action_records_skipped_resources_after_apply(self):
+        call_order = []
+        skipped_payload = {"nodepools": {}, "nodes": {"n1": "NotReady"}}
+        scheduler = mock.Mock()
+        scheduler.name = "kubernetes"
+        scheduler.setup_scheduler_resources.side_effect = lambda **kwargs: (
+            call_order.append("setup"),
+            kwargs.get("tests"),
+        )[1]
+        scheduler.apply_scheduler_resources.side_effect = lambda: (
+            call_order.append("apply")
+        )
+        scheduler.get_skipped_resources.return_value = skipped_payload
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                mock.patch("chs.cli.RambleManager") as mock_rm_cls,
+                mock.patch("chs.cli.archive_workspace"),
+                mock.patch(
+                    "chs.cli._drop_unprovisioned_multi_slice_tests",
+                    return_value=([{"name": "t1"}], None, []),
+                ),
+            ):
+                rm = mock_rm_cls.return_value
+                rm.path = tmpdir
+                rm.execute_experiments.return_value = ["job-1"]
+                rm.update_run_entry.side_effect = lambda updates: (
+                    call_order.append(("update_run_entry", updates))
+                )
+
+                job_ids = cli.run_action(
+                    suite="lite",
+                    scheduler_obj=scheduler,
+                    tests=[{"name": "t1"}],
+                    workspace_name="ws-1",
+                    workspaces_base_dir=tmpdir,
+                    machine_type="a3-highgpu-8g",
+                    run_id="run-1",
+                )
+
+        self.assertEqual(job_ids, ["job-1"])
+        self.assertEqual(
+            call_order,
+            [
+                "setup",
+                "apply",
+                ("update_run_entry", {"skipped_resources": skipped_payload}),
+            ],
+        )
 
 
 if __name__ == "__main__":

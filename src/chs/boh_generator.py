@@ -789,7 +789,83 @@ class BOHGenerator:
                         ].string_value = reason_code
                 self.report.test_results.append(result)
 
+        self._append_skipped_resources(
+            run_data.get("skipped_resources"), node_mapping
+        )
         return self.report
+
+    def _append_skipped_resources(
+        self,
+        skipped_data: dict[str, Any] | None,
+        node_mapping: dict[str, str],
+    ) -> None:
+        """Appends RESULT_STATUS_SKIPPED entries from run metadata."""
+        if not skipped_data:
+            return
+
+        nodepools = skipped_data.get("nodepools", {})
+        nodes_dict = skipped_data.get("nodes", {})
+        if not nodepools and not nodes_dict:
+            return
+
+        executed_tests = list(
+            dict.fromkeys(
+                (tr.test_name, tr.test_level) for tr in self.report.test_results
+            )
+        )
+        if not executed_tests:
+            tests_field = self.report.system_info.metadata.fields.get("tests")
+            if tests_field and tests_field.string_value:
+                executed_tests = [
+                    (t.strip(), "")
+                    for t in tests_field.string_value.split(",")
+                    if t.strip()
+                ]
+        if not executed_tests:
+            executed_tests = [("pre-flight", "")]
+
+        pool_nodes_seen = {
+            n for info in nodepools.values() for n in info.get("nodes", [])
+        }
+        nodes_by_reason: dict[str, list[str]] = {}
+        for node_name, reason in nodes_dict.items():
+            if node_name not in pool_nodes_seen:
+                nodes_by_reason.setdefault(reason, []).append(node_name)
+
+        def _add_skipped(
+            test_name: str,
+            test_level: str,
+            targets: list[str],
+            reason: str,
+            nodepool: str = "",
+        ) -> None:
+            tr = pb.TestResult(
+                test_name=test_name,
+                test_level=test_level,
+                result_status=pb.RESULT_STATUS_SKIPPED,
+            )
+            for name in targets:
+                tr.target_resources.add(
+                    node_name=name,
+                    instance_id=node_mapping.get(name, ""),
+                )
+            tr.metadata.fields["reason"].string_value = reason
+            if nodepool:
+                tr.metadata.fields["nodepool"].string_value = nodepool
+            self.report.test_results.append(tr)
+
+        for test_name, test_level in executed_tests:
+            for pool, info in nodepools.items():
+                pool_nodes = info.get("nodes", [])
+                _add_skipped(
+                    test_name,
+                    test_level,
+                    pool_nodes or [pool],
+                    info.get("reason", ""),
+                    nodepool=pool,
+                )
+            for reason, node_names in nodes_by_reason.items():
+                _add_skipped(test_name, test_level, node_names, reason)
 
 
 def parse_tier_results_from_boh(

@@ -65,6 +65,7 @@ class RunSummaryData:
     test_summaries: list[TestGroupSummary]
     errors_and_warnings: list[HardErrorEvent] = field(default_factory=list)
     has_tests_or_resources_filter: bool = False
+    skipped_nodes: int = 0
 
 
 def filter_test_results(
@@ -73,7 +74,7 @@ def filter_test_results(
     resources: list[str] | None = None,
 ) -> list[pb.TestResult]:
     filtered_results = []
-    for result in boh.test_results:
+    for result in report_data.executed_results(boh):
         match_tests = True
         match_resources = True
 
@@ -107,8 +108,13 @@ def aggregate_boh_summary(
     pm = plugin_manager or PluginManager()
 
     filtered_results = filter_test_results(boh, tests, resources)
+    has_skipped = any(
+        r.result_status == pb.RESULT_STATUS_SKIPPED for r in boh.test_results
+    )
 
-    if not filtered_results:
+    if not filtered_results and not (
+        has_skipped and not tests and not resources
+    ):
         return RunSummaryData(
             run_id="",
             submission_time="",
@@ -152,11 +158,18 @@ def aggregate_boh_summary(
     elif boh.created_at:
         time_str = boh.created_at.ToDatetime().strftime("%Y-%m-%d %H:%M:%S")
 
-    all_nodes = set()
-    for r in boh.test_results:
-        for t in r.target_resources:
-            all_nodes.add(t.node_name)
-    total_nodes = len(all_nodes)
+    executed_nodes = {
+        t.node_name
+        for r in report_data.executed_results(boh)
+        for t in r.target_resources
+        if t.node_name
+    }
+    skipped_nodes = {
+        e
+        for e in report_data.skipped_entities(boh)
+        if not report_data.is_nodepool_placeholder(e)
+    }
+    total_nodes = len(executed_nodes | skipped_nodes)
 
     grouped_results = {}
     for result in filtered_results:
@@ -421,4 +434,5 @@ def aggregate_boh_summary(
         test_summaries=test_summaries,
         errors_and_warnings=errors_and_warnings,
         has_tests_or_resources_filter=bool(tests or resources),
+        skipped_nodes=len(skipped_nodes - executed_nodes),
     )

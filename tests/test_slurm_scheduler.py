@@ -574,6 +574,34 @@ class TestSlurmNodesUnderTest(unittest.TestCase):
         with self.assertNoLogs(slurm.logger, level="WARNING"):
             nodes = self.scheduler.get_nodes_under_test()
         self.assertEqual(nodes, ["n1", "n2", "n3", "n4"])
+        self.assertEqual(self.scheduler.node_skip_reasons, {})
+
+    def test_records_skip_reasons_with_chs_run_priority_over_non_idle(self):
+        # n1 is idle, n2 is non-idle only, n3 is non-idle AND targeted by run-a,
+        # n4 is idle AND targeted by run-a.
+        self._patch_slurm(
+            FakeSlurm(
+                [
+                    _row("n3", run_id="run-a"),
+                    _row("n4", run_id="run-a"),
+                ],
+                idle=["n1", "n4"],
+            )
+        )
+        nodes = self.scheduler.get_nodes_under_test()
+        self.assertEqual(nodes, ["n1"])
+        self.assertNotIn("n1", self.scheduler.node_skip_reasons)
+        self.assertIn(
+            "not idle", self.scheduler.node_skip_reasons["n2"].lower()
+        )
+        self.assertEqual(
+            self.scheduler.node_skip_reasons["n3"],
+            "Targeted by CHS run 'run-a'.",
+        )
+        self.assertEqual(
+            self.scheduler.node_skip_reasons["n4"],
+            "Targeted by CHS run 'run-a'.",
+        )
 
 
 if __name__ == "__main__":

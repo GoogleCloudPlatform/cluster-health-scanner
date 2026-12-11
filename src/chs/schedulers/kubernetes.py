@@ -519,11 +519,18 @@ def _node_tpu_topology(
     return pool_to_topology.get(nodepool, "")
 
 
+def _warn(fmt: str, *args: Any) -> str:
+    """Logs a warning with %-formatting and returns the formatted message."""
+    logger.warning(fmt, *args)
+    return fmt % args if args else fmt
+
+
 def _record_pool_node(
     data: "TpuSliceData",
     unhealthy_pools: set[str],
     node_name: str,
     labels: dict[str, str],
+    pool_skip_reasons: dict[str, str] | None = None,
 ) -> None:
     """Records a node that is tested as part of its whole node pool."""
     nodepool = labels.get("cloud.google.com/gke-nodepool")
@@ -549,23 +556,25 @@ def _record_pool_node(
                     data.pool_to_accelerator[nodepool] = tpu_type
         else:
             if nodepool not in unhealthy_pools:
-                if matched_state is None:
-                    logger.warning(
-                        "Skipping nodepool '%s' because the %s "
-                        "topology is unsupported.",
-                        nodepool,
-                        SUPPORTED_DYNAMIC_SLICE_TOPOLOGY,
-                    )
-                else:
-                    logger.warning(
-                        "Skipping nodepool '%s' because the %s "
-                        "topology is currently unhealthy.",
-                        nodepool,
-                        SUPPORTED_DYNAMIC_SLICE_TOPOLOGY,
-                    )
+                fmt = (
+                    "Skipping nodepool '%s' because the %s "
+                    "topology is unsupported."
+                    if matched_state is None
+                    else "Skipping nodepool '%s' because the %s "
+                    "topology is currently unhealthy."
+                )
+                msg = _warn(fmt, nodepool, SUPPORTED_DYNAMIC_SLICE_TOPOLOGY)
+                if pool_skip_reasons is not None:
+                    pool_skip_reasons[nodepool] = msg
             unhealthy_pools.add(nodepool)
             data.purge_pool(nodepool)
     elif not topology:
+        if nodepool not in unhealthy_pools and pool_skip_reasons is not None:
+            pool_skip_reasons[nodepool] = _warn(
+                "Skipping nodepool '%s' because it is missing the %s label.",
+                nodepool,
+                _TPU_TOPOLOGY_LABEL,
+            )
         unhealthy_pools.add(nodepool)
         data.purge_pool(nodepool)
     elif nodepool not in unhealthy_pools:
@@ -695,6 +704,9 @@ class KubernetesScheduler(BaseScheduler):
         self.workspace_config_dir: str | None = None
         self._image_pull_errors_since: dict[str, float] = {}
         self._jobs_to_stop: set[str] = set()
+        self._unhealthy_node_reasons: dict[str, str] = {}
+        self._slice_failure_reasons: dict[str, str] = {}
+        self._skipped_node_objects: dict[str, dict] = {}
 
     def _resolve_project_id(self, node: str) -> str:
         """Resolves GCP project ID from Kubernetes node providerID or ADC."""
@@ -1061,11 +1073,11 @@ class KubernetesScheduler(BaseScheduler):
         """Returns the node objects of node_names, in node_names order."""
         if not node_names:
             return []
-        index = {
-            n.get("metadata", {}).get("name"): n
-            for n in self._fetch_raw_node_resources()
-            if n.get("metadata", {}).get("name")
-        }
+        raw_resources = self._fetch_raw_node_resources()
+        index = dict(self._skipped_node_objects)
+        for n in raw_resources:
+            if name := n.get("metadata", {}).get("name"):
+                index[name] = n
         return [index[n] for n in node_names if n in index]
 
     def _group_nodes_by_slice(
@@ -1455,13 +1467,21 @@ class KubernetesScheduler(BaseScheduler):
             if _is_accelerator_node(node, dra_gpu_nodes):
                 resolved_resources.append(node)
             elif _is_gpu_machine_node(node):
-                logger.warning(
-                    "Skipping GPU node '%s': it neither advertises allocatable "
-                    "nvidia.com/gpu nor publishes %s ResourceSlices. Check "
-                    "the NVIDIA device plugin or DRA driver on the node.",
-                    _node_name(node),
-                    NVIDIA_GPU_DRA_DRIVER,
+                node_name = _node_name(node)
+                reason = (
+                    "GPU node neither advertises allocatable nvidia.com/gpu "
+                    f"nor publishes {NVIDIA_GPU_DRA_DRIVER} ResourceSlices. "
+                    "Check the NVIDIA device plugin or DRA driver on the node."
                 )
+                logger.warning("Skipping GPU node '%s': %s", node_name, reason)
+                if node_name:
+                    self.node_skip_reasons[node_name] = reason
+                    self._skipped_node_objects[node_name] = node
+                    instance_id = (
+                        (node.get("metadata") or {}).get("annotations") or {}
+                    ).get("container.googleapis.com/instance_id")
+                    if instance_id:
+                        self.node_to_instance_id[node_name] = str(instance_id)
 
         if pools:
             found_pools = {_nodepool(node) for node in resolved_resources}
@@ -1489,6 +1509,9 @@ class KubernetesScheduler(BaseScheduler):
 
             if (node_resource.get("spec") or {}).get("unschedulable", False):
                 unhealthy_node_names.add(node_name)
+                self._unhealthy_node_reasons[node_name] = (
+                    "Node is cordoned (unschedulable)."
+                )
                 continue
 
             conditions = (node_resource.get("status") or {}).get(
@@ -1502,6 +1525,7 @@ class KubernetesScheduler(BaseScheduler):
             )
             if not is_ready:
                 unhealthy_node_names.add(node_name)
+                self._unhealthy_node_reasons[node_name] = "Node is NotReady."
 
         return unhealthy_node_names
 
@@ -1524,6 +1548,8 @@ class KubernetesScheduler(BaseScheduler):
 
         data = TpuSliceData()
         unhealthy_pools = set()
+        pool_skip_reasons: dict[str, str] = {}
+        pool_all_nodes: dict[str, set[str]] = defaultdict(set)
 
         for node in nodes:
             metadata = node.get("metadata", {})
@@ -1543,7 +1569,15 @@ class KubernetesScheduler(BaseScheduler):
             if self.nodes_arg and is_provision_only:
                 _record_subslice_node(data, node_name, labels)
             else:
-                _record_pool_node(data, unhealthy_pools, node_name, labels)
+                if pool_label := labels.get(_NODEPOOL_LABEL):
+                    pool_all_nodes[pool_label].add(node_name)
+                _record_pool_node(
+                    data,
+                    unhealthy_pools,
+                    node_name,
+                    labels,
+                    pool_skip_reasons=pool_skip_reasons,
+                )
                 pool = data.node_to_pool.get(node_name)
                 if pool:
                     pool_topo = data.pool_to_topology.get(pool)
@@ -1555,6 +1589,11 @@ class KubernetesScheduler(BaseScheduler):
                         data.pool_expected_hosts[pool] = expected
                     if not is_provision_only and expected == 1:
                         data.single_host_pools.add(pool)
+
+        for pool, reason in pool_skip_reasons.items():
+            self.record_skipped_nodepool(
+                pool, reason, pool_all_nodes.get(pool, ())
+            )
 
         if unhealthy_pools:
             logger.warning(
@@ -1621,8 +1660,22 @@ class KubernetesScheduler(BaseScheduler):
             self._resolved_nodes = []
             return []
 
+        raw_node_set = set(raw_nodes)
         busy_nodes = self._get_busy_nodes(target_nodes=raw_nodes)
-        excluded_nodes = busy_nodes | self._get_not_ready_nodes()
+        self.record_skipped_nodes(
+            busy_nodes,
+            "Node has active accelerator workloads (skipped to avoid "
+            "disrupting running tasks).",
+        )
+
+        self._unhealthy_node_reasons = {}
+        not_ready_nodes = self._get_not_ready_nodes()
+        for node in not_ready_nodes & raw_node_set:
+            self.node_skip_reasons[node] = self._unhealthy_node_reasons.get(
+                node, "Node is NotReady or cordoned."
+            )
+
+        excluded_nodes = busy_nodes | not_ready_nodes
         for run_id, run_nodes in sorted(
             self.find_runs_targeting_nodes(raw_nodes).items()
         ):
@@ -1631,6 +1684,9 @@ class KubernetesScheduler(BaseScheduler):
                 "Skipping %d node(s) targeted by CHS run '%s'.",
                 len(run_nodes),
                 run_id,
+            )
+            self.record_skipped_nodes(
+                run_nodes, f"Targeted by CHS run '{run_id}'."
             )
 
         topology = self._get_tpu_slices()
@@ -1653,6 +1709,7 @@ class KubernetesScheduler(BaseScheduler):
                     "its parent slice is unhealthy.",
                     node,
                 )
+                self.node_skip_reasons[node] = "Parent TPU slice is unhealthy."
 
         if subslice_candidates:
             excluded_nodes |= self._nodes_unfit_for_subslice(
@@ -1669,12 +1726,13 @@ class KubernetesScheduler(BaseScheduler):
 
         if self.require_whole_slices:
             for pool, busy in self.partially_busy_slices.items():
-                logger.warning(
+                msg = _warn(
                     "Cannot run multi-host test(s) on slice '%s': the "
                     "following node(s) are busy or unavailable: %s",
                     pool,
                     format_names(busy),
                 )
+                self.record_skipped_nodepool(pool, msg, topology.pools[pool])
             valid_nodes = [
                 n
                 for n in raw_nodes
@@ -1695,7 +1753,7 @@ class KubernetesScheduler(BaseScheduler):
             ]
             for pool in busy_dynamic_pools:
                 busy = self.partially_busy_slices.pop(pool)
-                logger.warning(
+                msg = _warn(
                     "Cannot run tests on dynamic TPU pool '%s': dynamic "
                     "slicing requires the entire pool to be available to "
                     "provision the Slice CR, but the following node(s) "
@@ -1703,6 +1761,7 @@ class KubernetesScheduler(BaseScheduler):
                     pool,
                     format_names(busy),
                 )
+                self.record_skipped_nodepool(pool, msg, topology.pools[pool])
                 excluded_nodes.update(topology.pools[pool])
             valid_nodes = [n for n in raw_nodes if n not in excluded_nodes]
 
@@ -1711,6 +1770,22 @@ class KubernetesScheduler(BaseScheduler):
         ]
         if valid_gpu_nodes:
             self._validate_gpu_allocation_mode(valid_gpu_nodes)
+
+        valid_node_set = set(valid_nodes)
+        for node in valid_node_set:
+            self.node_skip_reasons.pop(node, None)
+        if self.nodes_arg:
+            skipped_targets = raw_node_set - valid_node_set
+            self.node_skip_reasons = {
+                n: r
+                for n, r in self.node_skip_reasons.items()
+                if n in skipped_targets
+            }
+            self.skipped_nodepools = {
+                pool: (reason, targeted)
+                for pool, (reason, nodes) in self.skipped_nodepools.items()
+                if (targeted := [n for n in nodes if n in skipped_targets])
+            }
 
         self._resolved_nodes = valid_nodes
         return self._resolved_nodes
@@ -1730,6 +1805,11 @@ class KubernetesScheduler(BaseScheduler):
                 format_names(unhealthy),
                 DYNAMIC_SINGLE_HOST_TOPOLOGY,
             )
+            self.record_skipped_nodes(
+                unhealthy,
+                f"{DYNAMIC_SINGLE_HOST_TOPOLOGY} TPU partition is not HEALTHY "
+                "or not labelled on the node.",
+            )
         in_slice = [
             node["metadata"]["name"]
             for node in self._get_node_objects(nodes)
@@ -1741,6 +1821,9 @@ class KubernetesScheduler(BaseScheduler):
                 "Excluded node(s) %s from testing because they are already "
                 "part of a TPU slice.",
                 format_names(in_slice),
+            )
+            self.record_skipped_nodes(
+                in_slice, "Node is already part of a TPU slice."
             )
         return set(unhealthy) | set(in_slice)
 
@@ -2804,6 +2887,14 @@ class KubernetesScheduler(BaseScheduler):
             if status == "ACTIVE"
         ]
         failed = [key for key in slice_keys if key not in active]
+        for key in failed:
+            state = slice_terminal_statuses.get(key)
+            self._slice_failure_reasons[key] = (
+                f"Dynamic slice for '{key}' entered state {state}."
+                if state
+                else f"Dynamic slice for '{key}' did not become ACTIVE "
+                f"within {timeout_sec}s."
+            )
         return active, failed
 
     def _existing_slice_states(self) -> dict[str, str | None]:
@@ -2932,6 +3023,7 @@ class KubernetesScheduler(BaseScheduler):
                     if slice_key not in self._subslice_nodes:
                         raise
                     logger.warning("%s", e)
+                    self._slice_failure_reasons[slice_key] = str(e)
                     failed_subslices.add(slice_key)
         finally:
             executor.shutdown(wait=True, cancel_futures=True)
@@ -2945,6 +3037,7 @@ class KubernetesScheduler(BaseScheduler):
         Only ACTIVE existing Slices are reused. Slices this run created that
         do not become ACTIVE are deleted.
         """
+        self._slice_failure_reasons = {}
         if not (self._tpu_slice_data and self.workspace_config_dir):
             return [], []
         specs = {
@@ -2966,7 +3059,7 @@ class KubernetesScheduler(BaseScheduler):
                 reused.append(slice_key)
             else:
                 occupied.append(slice_key)
-                logger.warning(
+                self._slice_failure_reasons[slice_key] = _warn(
                     "Cannot provision a dynamic slice for '%s': its TPU "
                     "partition is held by an existing slice in state %s.",
                     slice_key,
@@ -3026,7 +3119,21 @@ class KubernetesScheduler(BaseScheduler):
             key for key in failed_slices if key not in self._subslice_nodes
         ]
         for pool in failed_pools:
+            pool_nodes = self._tpu_slice_data.pools.get(
+                pool
+            ) or target_slices.get(pool, ())
+            reason = self._slice_failure_reasons.get(
+                pool,
+                f"Dynamic slice provisioning failed for nodepool '{pool}'.",
+            )
+            self.record_skipped_nodepool(pool, reason, pool_nodes)
             self._tpu_slice_data.purge_pool(pool)
+        for node in failed_subslices:
+            self.node_skip_reasons[node] = self._slice_failure_reasons.get(
+                node,
+                f"{DYNAMIC_SINGLE_HOST_TOPOLOGY} single-host slice could not "
+                "be provisioned.",
+            )
         self._subslice_nodes.difference_update(failed_subslices)
 
         nodes_to_remove = {
@@ -3040,6 +3147,7 @@ class KubernetesScheduler(BaseScheduler):
                 raise ChsSchedulerException(
                     "All targeted dynamic slices failed to provision: "
                     f"{', '.join(failed_slices)}."
+                    f"{self.format_skipped_summary()}"
                 )
 
         if failed_pools:

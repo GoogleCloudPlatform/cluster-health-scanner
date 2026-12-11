@@ -43,6 +43,7 @@ class TestBOHGenerator(unittest.TestCase):
 
     def tearDown(self):
         self.test_dir.cleanup()
+        logging.disable(logging.NOTSET)
 
     def _write_json(self, data):
         with open(self.test_json_path, "w") as f:
@@ -2412,6 +2413,94 @@ class TestBOHGenerator(unittest.TestCase):
         self.assertEqual(len(report.test_results), 1)
         self.assertEqual(
             report.test_results[0].result_status, pb.RESULT_STATUS_TIMEOUT
+        )
+
+    def test_generate_appends_skipped_resources_from_run_data(self):
+        """Appends RESULT_STATUS_SKIPPED with real (test_name, test_level)."""
+        self._write_json(
+            {
+                "workspace_name": "ws-skipped",
+                "experiments": [
+                    {
+                        "experiment_name": "exp_ok",
+                        "application_name": "tpu-info",
+                        "workload_name": "local",
+                        "RAMBLE_VARIABLES": {"node": "node-ok"},
+                        "CONTEXTS": [],
+                    }
+                ],
+            }
+        )
+
+        generator = BOHGenerator(self.test_json_path)
+        with mock.patch.object(
+            generator.app_data,
+            "get_run",
+            return_value={
+                "node_to_instance_id": {
+                    "node-p1": "inst-p1",
+                    "node-solo-1": "inst-solo-1",
+                },
+                "skipped_resources": {
+                    "nodepools": {
+                        "pool-bad": {
+                            "reason": "Nodepool has 3/4 ready nodes",
+                            "nodes": ["node-p1", "node-p2"],
+                        },
+                        "pool-empty": {
+                            "reason": "No ready nodes in nodepool",
+                            "nodes": [],
+                        },
+                    },
+                    "nodes": {
+                        "node-p1": "Duplicate should be deduped",
+                        "node-solo-1": "Node is cordoned / unschedulable",
+                        "node-solo-2": "Node is cordoned / unschedulable",
+                    },
+                },
+            },
+        ):
+            report = generator.generate()
+
+        skipped = [
+            tr
+            for tr in report.test_results
+            if tr.result_status == pb.RESULT_STATUS_SKIPPED
+        ]
+        # 2 skipped nodepools + 1 reason-grouped individual node entry = 3
+        self.assertEqual(len(skipped), 3)
+        for tr in skipped:
+            self.assertEqual(tr.test_name, "tpu-info")
+            self.assertEqual(tr.test_level, "local")
+
+        by_key = {
+            (
+                tr.metadata.fields["nodepool"].string_value
+                if "nodepool" in tr.metadata.fields
+                else tr.metadata.fields["reason"].string_value
+            ): tr
+            for tr in skipped
+        }
+
+        pool_bad = by_key["pool-bad"]
+        self.assertEqual(
+            pool_bad.metadata.fields["reason"].string_value,
+            "Nodepool has 3/4 ready nodes",
+        )
+        self.assertEqual(
+            [(t.node_name, t.instance_id) for t in pool_bad.target_resources],
+            [("node-p1", "inst-p1"), ("node-p2", "")],
+        )
+
+        pool_empty = by_key["pool-empty"]
+        self.assertEqual(
+            [t.node_name for t in pool_empty.target_resources], ["pool-empty"]
+        )
+
+        solo = by_key["Node is cordoned / unschedulable"]
+        self.assertEqual(
+            [(t.node_name, t.instance_id) for t in solo.target_resources],
+            [("node-solo-1", "inst-solo-1"), ("node-solo-2", "")],
         )
 
 

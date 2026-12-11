@@ -530,3 +530,127 @@ def test_no_fallback_target_when_generator_evaluated_no_thresholds():
         summary.test_summaries[0].target_criteria
         == "Target: Bandwidth (median) >= 1045 GB/s"
     )
+
+
+def test_html_report_skipped_resources_folded_into_incomplete():
+    """Skipped resources show as INCOMPLETE with SKIPPED test tooltips."""
+    boh = pb.BillOfHealth(report_id="test-skipped-html")
+    ok = boh.test_results.add(
+        test_name="tpu-info",
+        test_level="local",
+        result_status=pb.RESULT_STATUS_SUCCESS,
+    )
+    ok.target_resources.add(node_name="tested-node-1")
+    ok.metrics.add(key="JAX Devices", unit="count").value.number_value = 8.0
+
+    sk_pool = boh.test_results.add(
+        test_name="tpu-info",
+        test_level="local",
+        result_status=pb.RESULT_STATUS_SKIPPED,
+    )
+    sk_pool.target_resources.add(node_name="pool-node-1")
+    sk_pool.target_resources.add(node_name="pool-node-2")
+    sk_pool.metadata.fields["nodepool"].string_value = "bad-pool"
+    sk_pool.metadata.fields["reason"].string_value = "Only 2/4 nodes ready"
+
+    empty_pool = boh.test_results.add(
+        test_name="tpu-info",
+        test_level="local",
+        result_status=pb.RESULT_STATUS_SKIPPED,
+    )
+    empty_pool.target_resources.add(node_name="empty-pool")
+    empty_pool.metadata.fields["nodepool"].string_value = "empty-pool"
+    empty_pool.metadata.fields["reason"].string_value = "Machine type mismatch"
+
+    for i in range(4):
+        sk_node = boh.test_results.add(
+            test_name="tpu-info",
+            test_level="local",
+            result_status=pb.RESULT_STATUS_SKIPPED,
+        )
+        sk_node.target_resources.add(node_name=f"bad-node-{i}")
+        sk_node.metadata.fields["reason"].string_value = "Node unschedulable"
+
+    gen = HtmlReportGenerator()
+    data = gen.generate_report_data(boh)
+
+    # 1 tested + 2 pool nodes + 4 individual nodes = 7 real nodes (0-node pool
+    # excluded from node totals).
+    assert data["summary"]["total_nodes"] == 7
+    assert data["summary"]["healthy_count"] == 1
+    assert data["summary"]["degraded_count"] == 0
+    assert data["summary"]["missing_metrics_count"] == 6
+    assert data["summary"]["total_test_suites"] == 1
+
+    # Test Suite Breakdown stays tested-only.
+    assert len(data["test_suite_breakdown"]) == 1
+    assert data["test_suite_breakdown"][0]["display_name"] == "tpu-info (local)"
+
+    by_name = {n["node_name"]: n for n in data["node_insights"]}
+    assert by_name["tested-node-1"]["status"] == "HEALTHY"
+    assert by_name["bad-node-0"]["status"] == "INCOMPLETE"
+    assert by_name["bad-node-0"]["tests"] == [
+        {
+            "display_name": "tpu-info (local)",
+            "status_str": "• SKIPPED",
+            "status_detail": "Node unschedulable",
+            "is_met": False,
+            "no_threshold": False,
+            "is_skipped": True,
+        }
+    ]
+    assert by_name["pool-node-1"]["status"] == "INCOMPLETE"
+    assert (
+        by_name["pool-node-1"]["tests"][0]["status_detail"]
+        == "Nodepool bad-pool: Only 2/4 nodes ready"
+    )
+    assert by_name["nodepool: empty-pool"]["status"] == "INCOMPLETE"
+    assert (
+        by_name["nodepool: empty-pool"]["tests"][0]["status_detail"]
+        == "Machine type mismatch"
+    )
+
+    html_str = gen.render_html(boh)
+    assert "Only 2/4 nodes ready" in html_str
+    assert "Node unschedulable" in html_str
+    assert "Machine type mismatch" in html_str
+
+
+def test_html_report_skipped_resources_empty_on_legacy_boh():
+    """Legacy BoH without skipped entries has no INCOMPLETE skipped cards."""
+    boh = pb.BillOfHealth(report_id="test-legacy-html")
+    ok = boh.test_results.add(
+        test_name="tpu-info",
+        test_level="local",
+        result_status=pb.RESULT_STATUS_SUCCESS,
+    )
+    ok.target_resources.add(node_name="node-1")
+    ok.metrics.add(key="JAX Devices", unit="count").value.number_value = 8.0
+
+    data = HtmlReportGenerator().generate_report_data(boh)
+    assert data["summary"]["total_nodes"] == 1
+    assert data["summary"]["healthy_count"] == 1
+    assert data["summary"]["missing_metrics_count"] == 0
+    assert len(data["node_insights"]) == 1
+
+
+def test_html_report_skipped_resources_all_skipped_uses_preflight_row():
+    """When all nodes are skipped and no tests ran, uses Pre-flight row."""
+    boh = pb.BillOfHealth(report_id="test-all-skipped-html")
+    sk = boh.test_results.add(
+        test_name="pre-flight",
+        test_level="",
+        result_status=pb.RESULT_STATUS_SKIPPED,
+    )
+    sk.target_resources.add(node_name="solo-001")
+    sk.metadata.fields["reason"].string_value = "Cordoned"
+
+    data = HtmlReportGenerator().generate_report_data(boh)
+    assert data["summary"]["total_nodes"] == 1
+    assert data["summary"]["missing_metrics_count"] == 1
+    assert data["node_insights"][0]["status"] == "INCOMPLETE"
+    assert data["node_insights"][0]["tests"][0]["display_name"] == (
+        "Pre-flight / Scheduling"
+    )
+    assert data["node_insights"][0]["tests"][0]["status_str"] == "• SKIPPED"
+    assert data["node_insights"][0]["tests"][0]["status_detail"] == "Cordoned"

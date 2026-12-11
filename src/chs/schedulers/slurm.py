@@ -30,6 +30,7 @@ from typing import Any
 
 
 from chs.schedulers.base import BaseScheduler
+from chs.utils.formatting import format_names
 from chs.utils.lifecycle import JobStatus
 import click
 
@@ -262,6 +263,7 @@ class SlurmScheduler(BaseScheduler):
         if self._resolved_nodes is not None:
             return self._resolved_nodes
 
+        self.node_skip_reasons = {}
         raw_nodes = self.resolve_raw_nodes()
         if not raw_nodes:
             self._resolved_nodes = []
@@ -282,11 +284,17 @@ class SlurmScheduler(BaseScheduler):
 
         busy_nodes = set(raw_nodes) - idle_nodes
         if busy_nodes:
-            logger.info(
-                "The following nodes are currently executing workloads and "
-                "will be skipped to avoid disruption: %s",
-                ", ".join(sorted(busy_nodes)),
+            reason = (
+                "Node is not idle (currently executing workloads or "
+                "unavailable)."
             )
+            logger.info(
+                "Skipping %d node(s) (%s): %s",
+                len(busy_nodes),
+                format_names(sorted(busy_nodes)),
+                reason,
+            )
+            self.record_skipped_nodes(busy_nodes, reason)
 
         targeted_nodes = set()
         for run_id, run_nodes in sorted(
@@ -297,6 +305,9 @@ class SlurmScheduler(BaseScheduler):
                 "Skipping %d node(s) targeted by CHS run '%s'.",
                 len(run_nodes),
                 run_id,
+            )
+            self.record_skipped_nodes(
+                run_nodes, f"Targeted by CHS run '{run_id}'."
             )
 
         valid_nodes = [

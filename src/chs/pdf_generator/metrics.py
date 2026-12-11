@@ -45,6 +45,7 @@ REASONS = {
         _Outcome.CANCELLED,
         _Outcome.FAILED_TO_EXECUTE,
         _Outcome.MISSING_METRICS,
+        _Outcome.SKIPPED,
     )
 }
 
@@ -144,7 +145,8 @@ class Metrics:
         self._host_topologies = host_topologies or {}
         self._hosts: dict[TestKey, set[str]] = collections.defaultdict(set)
         statuses: dict[TestKey, set[int]] = collections.defaultdict(set)
-        for r in boh.test_results:
+        non_skipped = report_data.executed_results(boh)
+        for r in non_skipped:
             key = (pm.resolve_test_name(r.test_name), r.test_level)
             self._hosts[key].update(hosts_of(r))
             statuses[key].add(r.result_status)
@@ -160,9 +162,7 @@ class Metrics:
         )
         self._specs = collections.defaultdict(dict)
         self._thresholds = collections.defaultdict(dict)
-        for group in extract_validation_data(
-            list(boh.test_results), plugin_manager=pm
-        ):
+        for group in extract_validation_data(non_skipped, plugin_manager=pm):
             key = (
                 pm.resolve_test_name(group.test_name),
                 group.test_level,
@@ -174,7 +174,7 @@ class Metrics:
                 if spec := _spec(row):
                     self._specs[key][spec] = None
         validated = set(self._rows)
-        for r in boh.test_results:
+        for r in non_skipped:
             key = (pm.resolve_test_name(r.test_name), r.test_level)
             if key not in validated:
                 self._add_report_metric_rows(key, r)
@@ -294,7 +294,11 @@ class Metrics:
         tests = health.tests if health else []
         if result_ids is None:
             return tests
-        return [t for t in tests if id(t.result) in result_ids]
+        return [
+            t
+            for t in tests
+            if t.outcome == _Outcome.SKIPPED or id(t.result) in result_ids
+        ]
 
     def cell(
         self,
@@ -308,9 +312,26 @@ class Metrics:
         tests = [
             t for t in self.node_tests(node, result_ids) if test_key(t) == key
         ]
-        tests.sort(key=lambda t: labels.order(hosts_of(t.result)))
+        if tests and all(t.outcome == _Outcome.SKIPPED for t in tests):
+            return [
+                model.Point(
+                    labels[node], None, REASONS[_Outcome.SKIPPED], False
+                )
+            ]
+        tests.sort(
+            key=lambda t: (
+                (len(labels.index),)
+                if t.outcome == _Outcome.SKIPPED
+                else labels.order(hosts_of(t.result))
+            )
+        )
         points = []
         for t in tests:
+            if t.outcome == _Outcome.SKIPPED:
+                points.append(
+                    model.Point(labels[node], None, REASONS[t.outcome], False)
+                )
+                continue
             targets = hosts_of(t.result)
             wrap = functools.partial(
                 labels.cell_text, key=key, targets=targets, viewer=node
@@ -331,6 +352,8 @@ class Metrics:
         self, key, test, label, wrap=str, *, metric: str | None = None
     ) -> list[model.Point]:
         """A result's metric values, or outcome/status when none."""
+        if test.outcome == _Outcome.SKIPPED:
+            return [model.Point(label, None, REASONS[test.outcome], False)]
         if test.outcome in REASONS:
             return [model.Point(label, None, wrap(REASONS[test.outcome]), True)]
         rows = self._result_rows(key, test)
@@ -488,7 +511,7 @@ class Metrics:
                 if bad[0] == _Outcome.ERROR
                 else REASONS.get(bad[0], DEGRADED)
             )
-            return model.Point(label, None, reason, True)
+            return model.Point(label, None, reason, bad[0] != _Outcome.SKIPPED)
         return model.Point(
             label, None, HEALTHY if outcomes else INCOMPLETE, False
         )

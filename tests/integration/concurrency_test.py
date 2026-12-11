@@ -132,6 +132,7 @@ def _tested_nodes(boh: dict) -> set[str]:
     return {
         resource["node_name"]
         for result in boh["test_results"]
+        if result.get("result_status") != "RESULT_STATUS_SKIPPED"
         for resource in result.get("target_resources", [])
     }
 

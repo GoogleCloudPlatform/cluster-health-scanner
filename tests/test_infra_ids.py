@@ -711,6 +711,60 @@ class TestInfraIdsEndToEndGeneration(unittest.TestCase):
         self.assertTrue((ws_dir / "bill_of_health.pdf").exists())
         self.assertFalse((ws_dir / "bill_of_health.html").exists())
 
+    def test_redact_boh_drops_empty_skipped_pool_and_redacts_skipped_hosts(
+        self,
+    ):
+        """0-node skipped pools are dropped instead of inflating host counts."""
+        boh = pb.BillOfHealth(report_id="lite-skip1", chs_version="0.6.1")
+        tr_ok = boh.test_results.add(
+            test_name="tpu-info",
+            test_level="local",
+            result_status=pb.RESULT_STATUS_SUCCESS,
+        )
+        tr_ok.target_resources.add(node_name="gke-n0", instance_id="1001")
+
+        tr_skip_host = boh.test_results.add(
+            test_name="tpu-info",
+            test_level="local",
+            result_status=pb.RESULT_STATUS_SKIPPED,
+        )
+        tr_skip_host.target_resources.add(
+            node_name="gke-n1", instance_id="1002"
+        )
+        tr_skip_host.metadata.fields[
+            "reason"
+        ].string_value = "Targeted by CHS run 'secret-run'."
+        tr_skip_host.metadata.fields["nodepool"].string_value = "secret-pool"
+
+        tr_empty_pool = boh.test_results.add(
+            test_name="tpu-info",
+            test_level="local",
+            result_status=pb.RESULT_STATUS_SKIPPED,
+        )
+        tr_empty_pool.target_resources.add(node_name="empty-pool")
+        tr_empty_pool.metadata.fields["nodepool"].string_value = "empty-pool"
+        tr_empty_pool.metadata.fields["reason"].string_value = "0 nodes."
+
+        hw_ids = {"gke-n0": ["chip-0"], "gke-n1": ["chip-1"]}
+        nodes = infra_ids.collect_boh_nodes(boh)
+        self.assertEqual(nodes, {"gke-n0", "gke-n1"})
+
+        host_id_map = infra_ids.build_host_id_map(hw_ids, nodes)
+        infra_ids.redact_boh(boh, host_id_map)
+
+        self.assertEqual(len(boh.test_results), 2)
+        skipped_res = [
+            r
+            for r in boh.test_results
+            if r.result_status == pb.RESULT_STATUS_SKIPPED
+        ]
+        self.assertEqual(len(skipped_res), 1)
+        self.assertEqual(
+            [t.node_name for t in skipped_res[0].target_resources],
+            [host_id_map["gke-n1"]],
+        )
+        self.assertEqual(list(skipped_res[0].metadata.fields.keys()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

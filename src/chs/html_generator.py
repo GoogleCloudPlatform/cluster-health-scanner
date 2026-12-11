@@ -43,7 +43,10 @@ _NODE_BADGE_STYLES = {
 def _outcome_text(outcome: report_data.TestOutcome) -> str:
     if outcome == report_data.TestOutcome.MET:
         return f"✓ {outcome.value}"
-    if outcome == report_data.TestOutcome.NO_THRESHOLD:
+    if outcome in (
+        report_data.TestOutcome.NO_THRESHOLD,
+        report_data.TestOutcome.SKIPPED,
+    ):
         return f"• {outcome.value}"
     return f"✕ {outcome.value}"
 
@@ -70,10 +73,7 @@ class HtmlReportGenerator:
         plugin_manager = PluginManager()
         summary = aggregate_boh_summary(boh)
 
-        all_nodes = set()
-        for tr in boh.test_results:
-            for t in tr.target_resources:
-                all_nodes.add(t.node_name)
+        non_skipped_results = report_data.executed_results(boh)
 
         def _extract_nodes(resources: list[str]) -> set[str]:
             res = set()
@@ -84,24 +84,6 @@ class HtmlReportGenerator:
                         res.add(n_clean)
             return res
 
-        degraded_nodes = set()
-        missing_metrics_nodes = set()
-        for ts in summary.test_summaries:
-            if (
-                not ts.group_has_no_thresholds
-                and not ts.explicit_skip_validation
-            ):
-                degraded_nodes.update(
-                    _extract_nodes(ts.unmet_threshold_resources)
-                )
-                missing_metrics_nodes.update(
-                    _extract_nodes(ts.missing_metrics_resources)
-                )
-                missing_metrics_nodes.update(
-                    _extract_nodes(ts.failed_to_execute_resources)
-                )
-
-        total_nodes = len(all_nodes)
         failed_count = sum(
             1 for e in summary.errors_and_warnings if e.type == "ERROR"
         )
@@ -151,7 +133,7 @@ class HtmlReportGenerator:
                     (health.node, t)
                 )
 
-        executed_tests = {tr.test_name.lower() for tr in boh.test_results}
+        executed_tests = {tr.test_name.lower() for tr in non_skipped_results}
 
         test_long_descriptions = report_data.test_descriptions()
 
@@ -326,6 +308,9 @@ class HtmlReportGenerator:
                         "no_threshold": (
                             t.outcome == report_data.TestOutcome.NO_THRESHOLD
                         ),
+                        "is_skipped": (
+                            t.outcome == report_data.TestOutcome.SKIPPED
+                        ),
                     }
                     for t in health.tests
                 ],
@@ -333,23 +318,33 @@ class HtmlReportGenerator:
             for health in node_health_list
         ]
 
+        real_node_insights = [
+            n
+            for n in node_insights
+            if not report_data.is_nodepool_placeholder(n["node_name"])
+        ]
+        total_nodes = len(real_node_insights)
         healthy_count = sum(
-            1 for n in node_insights if n["status"] == "HEALTHY"
+            1 for n in real_node_insights if n["status"] == "HEALTHY"
         )
         degraded_count = sum(
-            1 for n in node_insights if n["status"] == "DEGRADED"
+            1 for n in real_node_insights if n["status"] == "DEGRADED"
         )
         potentially_degraded_count = sum(
-            1 for n in node_insights if n["status"] == "POTENTIALLY DEGRADED"
+            1
+            for n in real_node_insights
+            if n["status"] == "POTENTIALLY DEGRADED"
         )
         missing_metrics_count = sum(
-            1 for n in node_insights if n["status"] == "INCOMPLETE"
+            1 for n in real_node_insights if n["status"] == "INCOMPLETE"
         )
 
-        detailed_reports = self._extract_detailed_reports(boh, plugin_manager)
+        detailed_reports = self._extract_detailed_reports(
+            non_skipped_results, plugin_manager
+        )
 
         validation_groups = extract_validation_data(
-            boh.test_results, plugin_manager=plugin_manager
+            non_skipped_results, plugin_manager=plugin_manager
         )
         validation_tables = [
             {
@@ -414,12 +409,14 @@ class HtmlReportGenerator:
         }
 
     def _extract_detailed_reports(
-        self, boh: pb.BillOfHealth, plugin_manager: PluginManager
+        self,
+        results: list[pb.TestResult],
+        plugin_manager: PluginManager,
     ) -> list[dict[str, Any]]:
         """Helper to extract structured detailed reports from plugins."""
         detailed_reports = []
         grouped_results: dict[tuple[str, str], list[pb.TestResult]] = {}
-        for result in boh.test_results:
+        for result in results:
             canonical_name = plugin_manager.resolve_test_name(result.test_name)
             key = (canonical_name or result.test_name, result.test_level)
             grouped_results.setdefault(key, []).append(result)

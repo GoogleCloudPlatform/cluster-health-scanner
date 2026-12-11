@@ -54,6 +54,7 @@ class TestOutcome(enum.Enum):
     CANCELLED = "CANCELLED"
     FAILED_TO_EXECUTE = "FAILED TO EXECUTE"
     MISSING_METRICS = "MISSING METRICS"
+    SKIPPED = "SKIPPED"
 
 
 class NodeStatus(enum.Enum):
@@ -239,16 +240,27 @@ def node_health(
     plugin_cache: dict[str, Any] = {}
     by_node: dict[str, list[_NodeTestEntry]] = defaultdict(list)
 
-    for tr in results:
-        target_nodes = {t.node_name for t in tr.target_resources}
-        if not target_nodes:
-            continue
-
+    def _resolve_names(tr: pb.TestResult) -> tuple[str, str]:
+        if tr.test_name == "pre-flight":
+            return "pre-flight", "Pre-flight / Scheduling"
         if tr.test_name not in resolved_name_cache:
             resolved_name_cache[tr.test_name] = (
                 plugin_manager.resolve_test_name(tr.test_name) or tr.test_name
             )
-        canonical_name = resolved_name_cache[tr.test_name]
+        canonical = resolved_name_cache[tr.test_name]
+        display = (
+            f"{canonical} ({tr.test_level})" if tr.test_level else canonical
+        )
+        return canonical, display
+
+    for tr in results:
+        if tr.result_status == pb.RESULT_STATUS_SKIPPED:
+            continue
+        target_nodes = {t.node_name for t in tr.target_resources}
+        if not target_nodes:
+            continue
+
+        canonical_name, display_name = _resolve_names(tr)
 
         if canonical_name not in plugin_cache:
             plugin_cache[canonical_name] = plugin_manager.get_plugin(
@@ -268,11 +280,6 @@ def node_health(
             if filtered:
                 eval_tr = filtered[0]
 
-        display_name = (
-            f"{canonical_name} ({tr.test_level})"
-            if tr.test_level
-            else canonical_name
-        )
         degrading_errors = [
             m
             for m in tr.metrics
@@ -353,9 +360,37 @@ def node_health(
                     )
                 )
 
-    return [
-        _judge_node(node, by_node[node], tiering) for node in sorted(by_node)
-    ]
+    judged: dict[str, NodeHealth] = {
+        node: _judge_node(node, by_node[node], tiering) for node in by_node
+    }
+
+    skipped_tests: dict[str, list[NodeTest]] = defaultdict(list)
+    seen_keys: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for tr in results:
+        if tr.result_status != pb.RESULT_STATUS_SKIPPED:
+            continue
+        canonical_name, display_name = _resolve_names(tr)
+        t_key = (canonical_name, tr.test_level)
+        for entity, detail in skipped_entities_of(tr):
+            if entity in judged or t_key in seen_keys[entity]:
+                continue
+            seen_keys[entity].add(t_key)
+            skipped_tests[entity].append(
+                NodeTest(
+                    result=tr,
+                    canonical_name=canonical_name,
+                    display_name=display_name,
+                    outcome=TestOutcome.SKIPPED,
+                    status_detail=detail,
+                )
+            )
+
+    for entity, node_tests in skipped_tests.items():
+        judged[entity] = NodeHealth(
+            entity, NodeStatus.INCOMPLETE, False, node_tests
+        )
+
+    return [judged[node] for node in sorted(judged)]
 
 
 def _judge_node(
@@ -633,3 +668,55 @@ def configured_thresholds(
         plugin_manager=plugin_manager,
     )
     return list(dict.fromkeys(s.format() for s in specs))
+
+
+def executed_results(
+    boh: pb.BillOfHealth | Sequence[pb.TestResult],
+) -> list[pb.TestResult]:
+    """Returns non-SKIPPED test results from a BillOfHealth or sequence."""
+    results = boh.test_results if isinstance(boh, pb.BillOfHealth) else boh
+    return [r for r in results if r.result_status != pb.RESULT_STATUS_SKIPPED]
+
+
+def is_nodepool_placeholder(entity: str) -> bool:
+    """Returns True if entity represents a 0-node skipped nodepool."""
+    return entity.startswith("nodepool: ")
+
+
+def is_skipped_health(health: NodeHealth) -> bool:
+    """Returns True if every recorded outcome for the entity is SKIPPED."""
+    return bool(health.tests) and all(
+        t.outcome == TestOutcome.SKIPPED for t in health.tests
+    )
+
+
+def skipped_entities_of(tr: pb.TestResult) -> list[tuple[str, str]]:
+    """Returns (entity_name, detail) pairs represented by a SKIPPED result."""
+    fields = tr.metadata.fields
+    reason = fields["reason"].string_value if "reason" in fields else ""
+    pool = fields["nodepool"].string_value if "nodepool" in fields else ""
+    targets = [t.node_name for t in tr.target_resources if t.node_name]
+    if pool and targets == [pool]:
+        return [(f"nodepool: {pool}", reason or f"Nodepool {pool} skipped")]
+    if pool:
+        detail = (
+            f"Nodepool {pool}: {reason}"
+            if reason
+            else f"Nodepool {pool} skipped"
+        )
+        return [(n, detail) for n in targets]
+    return [(n, reason) for n in targets]
+
+
+def skipped_entities(
+    boh: pb.BillOfHealth | Sequence[pb.TestResult],
+) -> dict[str, str]:
+    """Maps each skipped entity (node or 'nodepool: <name>') to its reason."""
+    results = boh.test_results if isinstance(boh, pb.BillOfHealth) else boh
+    entities: dict[str, str] = {}
+    for tr in results:
+        if tr.result_status != pb.RESULT_STATUS_SKIPPED:
+            continue
+        for entity, detail in skipped_entities_of(tr):
+            entities.setdefault(entity, detail)
+    return entities

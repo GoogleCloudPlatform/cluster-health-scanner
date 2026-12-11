@@ -82,7 +82,7 @@ __BOH_OVERVIEW_RAW_DATA_JSON__
         <div class="text-3xl font-extrabold text-slate-900 mt-1">
           <span id="totalNodes">0</span> <span class="text-xs font-normal text-slate-600">nodes</span>
         </div>
-        <div id="nodeStatusDetail" class="text-xs text-slate-700 mt-2">0 Degraded • 0 Missing Metrics • 0 Healthy</div>
+        <div id="nodeStatusDetail" class="text-xs text-slate-700 mt-2">0 Degraded • 0 Incomplete • 0 Healthy</div>
       </div>
 
       <!-- Card 2: Test Suite Executions -->
@@ -490,7 +490,7 @@ __BOH_OVERVIEW_RAW_DATA_JSON__
               ${displayTests.map(t => `
                 <div class="px-2.5 py-1.5 rounded bg-slate-50 border border-slate-200/60 flex items-center justify-between gap-2 text-xs">
                   <span class="text-slate-800 font-medium flex-1 break-words whitespace-normal">${t.display_name}</span>
-                  <span class="${t.is_met ? 'text-emerald-700 font-bold' : t.no_threshold ? 'text-slate-600 font-bold' : 'text-red-600 font-bold'} text-[11px] shrink-0 whitespace-nowrap">
+                  <span class="${t.is_met ? 'text-emerald-700 font-bold' : t.no_threshold ? 'text-slate-600 font-bold' : t.is_skipped ? 'text-slate-600 font-bold' : 'text-red-600 font-bold'} text-[11px] shrink-0 whitespace-nowrap">
                     ${t.status_str}
                   </span>
                   ${t.status_detail ? helpTooltip(t.status_detail) : ''}
@@ -821,7 +821,7 @@ __BOH_OVERVIEW_RAW_DATA_JSON__
 
     function helpTooltip(text) {
       const safeText = escapeHtml(text);
-      return `<span class="relative group/tip inline-flex items-center shrink-0"><span class="cursor-help text-slate-400 hover:text-slate-600 inline-flex items-center justify-center w-4 h-4 rounded-full border border-slate-300 text-[10px] font-bold transition" tabindex="0" role="img" aria-label="${safeText}">?</span><span class="pointer-events-none absolute right-0 bottom-full mb-1.5 hidden group-hover/tip:block group-focus-within/tip:block w-48 p-2 bg-slate-900/95 text-white text-[11px] font-normal rounded shadow-lg z-50 whitespace-normal leading-snug break-words">${safeText}</span></span>`;
+      return `<span class="relative group/tip inline-flex items-center shrink-0"><span class="cursor-help text-slate-400 hover:text-slate-600 inline-flex items-center justify-center w-4 h-4 rounded-full border border-slate-300 text-[10px] font-bold transition" tabindex="0" role="img" aria-label="${safeText}">?</span><span class="pointer-events-none absolute right-0 bottom-full mb-1.5 hidden group-hover/tip:block group-focus-within/tip:block w-64 p-2 bg-slate-900/95 text-white text-[11px] font-normal rounded shadow-lg z-50 whitespace-normal leading-snug break-words">${safeText}</span></span>`;
     }
 
     function renderPotentialErrors() {
@@ -896,7 +896,7 @@ __BOH_OVERVIEW_RAW_DATA_JSON__
       const parts = [];
       parts.push(`${summary.degraded_count || 0} Degraded`);
       if (summary.potentially_degraded_count) parts.push(`${summary.potentially_degraded_count} Potentially Degraded`);
-      if (summary.missing_metrics_count) parts.push(`${summary.missing_metrics_count} Missing Metrics`);
+      if (summary.missing_metrics_count) parts.push(`${summary.missing_metrics_count} Incomplete`);
       parts.push(`${summary.healthy_count || 0} Healthy`);
       document.getElementById('nodeStatusDetail').textContent = parts.join(' \u2022 ');
       document.getElementById('totalSuites').textContent = summary.total_test_suites || 0;

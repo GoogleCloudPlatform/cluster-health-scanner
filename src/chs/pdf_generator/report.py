@@ -22,6 +22,7 @@ results and potential errors and warnings.
 import dataclasses
 import functools
 
+from chs.core import report_data
 from chs.pdf_generator import layout
 from chs.pdf_generator import model
 from chs.pdf_generator.layout import Cell, Column, Paragraph, Table
@@ -322,16 +323,23 @@ def _overview(
                 [_rollup(s.hosts) for s in grouped],
             )
         if loose:
-            heading = (
-                "Health summary by ungrouped host"
-                if grouped
-                else "Health summary by host"
-            )
-            flowables += _health_strip(
-                heading,
-                "hosts",
-                [r.status for s in loose for r in s.hosts],
-            )
+            loose_hosts = [
+                r
+                for s in loose
+                for r in s.hosts
+                if not report_data.is_nodepool_placeholder(r.name)
+            ]
+            if loose_hosts:
+                heading = (
+                    "Health summary by ungrouped host"
+                    if grouped
+                    else "Health summary by host"
+                )
+                flowables += _health_strip(
+                    heading,
+                    "hosts",
+                    [r.status for r in loose_hosts],
+                )
     if report.tests:
         columns = [
             Column("Test", 1.5, "bold"),
@@ -446,9 +454,14 @@ def _section(
         pairs.append(("Topology", Cell(section.topology, "bold")))
     if section.group_id is not None and section.group_id_label:
         pairs.append((section.group_id_label, Cell(section.group_id, "bold")))
-    pairs.append(("Hosts", Cell(str(len(section.hosts)), "bold")))
+    real_hosts = [
+        r
+        for r in section.hosts
+        if not report_data.is_nodepool_placeholder(r.name)
+    ]
+    pairs.append(("Hosts", Cell(str(len(real_hosts)), "bold")))
     pairs.extend(
-        (k, Cell(str(n), "bold")) for k, n in _counts(section.hosts).items()
+        (k, Cell(str(n), "bold")) for k, n in _counts(real_hosts).items()
     )
     if section.pool_label and section.pool_summary:
         pairs.append((section.pool_label, Cell(section.pool_summary, "bold")))

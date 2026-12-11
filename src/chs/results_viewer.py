@@ -18,9 +18,11 @@ import logging
 import os
 from google.protobuf import text_format, json_format
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 
 from chs.protos import bill_of_health_pb2 as pb
+from chs.core import report_data
 from chs.core.plugin_manager import PluginManager
 from chs import exceptions as ex
 from chs.core.utils import rendering
@@ -129,9 +131,12 @@ class ResultsViewer:
 
         self.console.print(f"Run ID: {summary_data.run_id}")
         self.console.print(f"Submission Time: {summary_data.submission_time}")
-        self.console.print(
-            f"Nodes under test: {summary_data.total_nodes} nodes"
-        )
+        nodes_line = f"Nodes under test: {summary_data.total_nodes} nodes"
+        skipped = summary_data.skipped_nodes
+        if isinstance(skipped, int) and skipped > 0:
+            tested = summary_data.total_nodes - skipped
+            nodes_line += f" ({tested} tested, {skipped} skipped)"
+        self.console.print(nodes_line)
 
         locations = (
             ("Check the interactive health report in", self.boh_html_uri),
@@ -148,6 +153,35 @@ class ResultsViewer:
                     soft_wrap=True,
                 )
 
+    def _matching_skipped_lines(
+        self,
+        tests: list[str] | None = None,
+        resources: list[str] | None = None,
+    ) -> list[str]:
+        """Returns formatted SKIPPED lines matching the given filters."""
+        seen: dict[str, str] = {}
+        for tr in self.boh.test_results:
+            if tr.result_status != pb.RESULT_STATUS_SKIPPED:
+                continue
+            if tests and tr.test_name not in tests:
+                continue
+            pool = (
+                tr.metadata.fields["nodepool"].string_value
+                if "nodepool" in tr.metadata.fields
+                else ""
+            )
+            for entity, detail in report_data.skipped_entities_of(tr):
+                if resources and not any(
+                    r in entity or (pool and r in pool) for r in resources
+                ):
+                    continue
+                seen.setdefault(entity, detail)
+        return [
+            f"[yellow]SKIPPED[/yellow] • {escape_markup(entity)}"
+            + (f" ({escape_markup(detail)})" if detail else "")
+            for entity, detail in seen.items()
+        ]
+
     def show_details(
         self, tests: list[str] | None = None, resources: list[str] | None = None
     ) -> None:
@@ -159,8 +193,9 @@ class ResultsViewer:
             return
 
         filtered_results = self._filter_results(tests, resources)
+        skipped_lines = self._matching_skipped_lines(tests, resources)
 
-        if not filtered_results:
+        if not filtered_results and not skipped_lines:
             self.console.print(
                 Panel(
                     "[yellow]No matching results found.[/yellow]",
@@ -169,6 +204,9 @@ class ResultsViewer:
                 )
             )
             return
+
+        for line in skipped_lines:
+            self.console.print(line, soft_wrap=True)
 
         grouped_results = {}
         for result in filtered_results:

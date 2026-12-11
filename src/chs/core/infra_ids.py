@@ -46,10 +46,23 @@ def _filter_struct_fields(
             del struct_msg.fields[key]
 
 
+def _is_empty_skipped_pool(result: pb.TestResult) -> bool:
+    """Returns True for a 0-node skipped nodepool placeholder result."""
+    if result.result_status != pb.RESULT_STATUS_SKIPPED:
+        return False
+    pool = result.metadata.fields.get("nodepool")
+    if not pool or not pool.string_value:
+        return False
+    targets = [t.node_name for t in result.target_resources if t.node_name]
+    return targets == [pool.string_value]
+
+
 def collect_boh_nodes(boh: pb.BillOfHealth) -> set[str]:
     """Returns the host names the test results refer to."""
     nodes: set[str] = set()
     for result in boh.test_results:
+        if _is_empty_skipped_pool(result):
+            continue
         nodes.update(t.node_name for t in result.target_resources)
         for metric in result.metrics:
             if node := metric.metadata.fields.get("node"):
@@ -145,6 +158,11 @@ def redact_boh(boh: pb.BillOfHealth, host_id_map: dict[str, str]) -> None:
         scrub(entity)
 
     replace = _build_host_replacer(host_id_map)
+
+    kept = [r for r in boh.test_results if not _is_empty_skipped_pool(r)]
+    if len(kept) != len(boh.test_results):
+        boh.ClearField("test_results")
+        boh.test_results.extend(kept)
 
     for result in boh.test_results:
         _filter_struct_fields(result.metadata, _TEST_METADATA_ALLOWLIST)

@@ -4109,10 +4109,7 @@ ramble:
         "builtins.open",
         new_callable=mock.mock_open,
         read_data=(
-            "apiVersion: batch/v1\n"
-            "kind: Job\n"
-            "metadata:\n"
-            "  name: my-job"
+            "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: my-job"
         ),
     )
     def test_extract_job_id_success(self, mock_open, _mock_logger):
@@ -4125,10 +4122,7 @@ ramble:
         "builtins.open",
         new_callable=mock.mock_open,
         read_data=(
-            "apiVersion: v1\n"
-            "kind: Service\n"
-            "metadata:\n"
-            "  name: my-service"
+            "apiVersion: v1\nkind: Service\nmetadata:\n  name: my-service"
         ),
     )
     def test_extract_job_id_no_job(self, mock_open, _mock_logger):
@@ -5456,13 +5450,47 @@ ramble:
 
         with self.assertRaisesRegex(
             ChsSchedulerException,
-            "^All targeted dynamic slices failed to provision: d1, d2\\.$",
+            r"All targeted dynamic slices failed to provision: d1, d2\."
+            r" Skipped 2 nodes \(d1, d2\): 2x2x1 single-host slice could not"
+            r" be provisioned\.",
         ):
             scheduler._drop_failed_slices(
                 ["d1", "d2"], {"d1": ["d1"], "d2": ["d2"]}
             )
         self.assertEqual(scheduler._resolved_nodes, [])
         self.assertEqual(scheduler._subslice_nodes, set())
+
+    def test_skipped_gpu_node_retains_metadata_for_get_host_metadata(
+        self, mock_logger
+    ):
+        scheduler = KubernetesScheduler()
+        broken_gpu = {
+            "metadata": {
+                "name": "gpu-broken-0",
+                "labels": {
+                    "cloud.google.com/gke-nodepool": "a3-ultra-pool",
+                    "node.kubernetes.io/instance-type": "a3-ultragpu-8g",
+                },
+                "annotations": {"container.googleapis.com/instance_id": "4242"},
+            },
+            "status": {"allocatable": {"cpu": "200"}},
+        }
+        with (
+            mock.patch.object(
+                scheduler, "_list_all_nodes", return_value=[broken_gpu]
+            ),
+            mock.patch.object(
+                scheduler, "_get_dra_gpu_pool_nodes", return_value={}
+            ),
+        ):
+            self.assertEqual(scheduler._fetch_raw_node_resources(), [])
+            meta = scheduler.get_host_metadata(["gpu-broken-0"])
+
+        self.assertIn("gpu-broken-0", scheduler.node_skip_reasons)
+        self.assertEqual(
+            meta["gpu-broken-0"],
+            {"nodepool": "a3-ultra-pool", "instance_id": "4242"},
+        )
 
     def _slice_manifests(self, *keys: str) -> dict[str, dict]:
         return {
@@ -5621,7 +5649,7 @@ ramble:
                         "cloud.google.com/gke-tpu-accelerator": "tpu-v4",
                         "cloud.google.com/gke-nodepool": "pool1",
                         (
-                            "cloud.google.com/" "gke-accelerator-topology-mode"
+                            "cloud.google.com/gke-accelerator-topology-mode"
                         ): "PROVISION_ONLY",
                         (
                             f"cloud.google.com/gke-tpu-partition-"
@@ -5746,7 +5774,7 @@ ramble:
                         "cloud.google.com/gke-tpu-accelerator": "tpu-v4",
                         "cloud.google.com/gke-nodepool": "pool1",
                         (
-                            "cloud.google.com/" "gke-accelerator-topology-mode"
+                            "cloud.google.com/gke-accelerator-topology-mode"
                         ): "PROVISION_ONLY",
                         (
                             f"cloud.google.com/gke-tpu-partition-"
@@ -5941,7 +5969,7 @@ ramble:
                         "cloud.google.com/gke-tpu-accelerator": "tpu-v4",
                         "cloud.google.com/gke-nodepool": "pool1",
                         (
-                            "cloud.google.com/" "gke-accelerator-topology-mode"
+                            "cloud.google.com/gke-accelerator-topology-mode"
                         ): "PROVISION_ONLY",
                         # Missing the topology state label completely
                     },
@@ -5954,10 +5982,7 @@ ramble:
 
         self.assertNotIn("pool1", res.pools)
         mock_logger.warning.assert_any_call(
-            (
-                "Skipping nodepool '%s' because the %s "
-                "topology is unsupported."
-            ),
+            ("Skipping nodepool '%s' because the %s topology is unsupported."),
             "pool1",
             SUPPORTED_DYNAMIC_SLICE_TOPOLOGY,
         )
@@ -8116,8 +8141,8 @@ class TestSchedulerDetection(unittest.TestCase):
         mock_which.return_value = False
 
         # In-cluster token exists
-        mock_exists.side_effect = (
-            lambda p: p == "/var/run/secrets/kubernetes.io/serviceaccount/token"
+        mock_exists.side_effect = lambda p: (
+            p == "/var/run/secrets/kubernetes.io/serviceaccount/token"
         )
 
         scheduler = detect_scheduler()
@@ -8134,8 +8159,8 @@ class TestSchedulerDetection(unittest.TestCase):
     ):
         """Test K8s detected out-of-cluster if kubeconfig exists."""
         # kubeconfig exists; kubectl binary is not required in PATH.
-        mock_exists.side_effect = lambda p: p == os.path.expanduser(
-            "~/.kube/config"
+        mock_exists.side_effect = lambda p: (
+            p == os.path.expanduser("~/.kube/config")
         )
 
         scheduler = detect_scheduler()
@@ -8150,8 +8175,8 @@ class TestSchedulerDetection(unittest.TestCase):
         self, mock_exists, mock_which, mock_current_context
     ):
         """Test K8s detection fails if no active context is set."""
-        mock_exists.side_effect = lambda p: p == os.path.expanduser(
-            "~/.kube/config"
+        mock_exists.side_effect = lambda p: (
+            p == os.path.expanduser("~/.kube/config")
         )
 
         with self.assertRaisesRegex(
@@ -8227,8 +8252,8 @@ class TestSchedulerDetection(unittest.TestCase):
     ):
         """Test KubeError from current_context returns None and raises
         no-active-context ChsSchedulerException."""
-        mock_exists.side_effect = lambda p: p == os.path.expanduser(
-            "~/.kube/config"
+        mock_exists.side_effect = lambda p: (
+            p == os.path.expanduser("~/.kube/config")
         )
         kube = install_fake_client(self)
         kube.fail_always(
@@ -8393,6 +8418,399 @@ class TestTpuSliceSummary(unittest.TestCase):
             self._scheduler(TpuSliceData()).get_tpu_slice_summary(["gpu-1"])
         )
         self.assertIsNone(SlurmScheduler().get_tpu_slice_summary(["n1"]))
+
+
+class TestSkippedResourceTracking(unittest.TestCase):
+    """Tests for skipped node/nodepool tracking and persistence."""
+
+    def setUp(self):
+        self.kube = install_fake_client(self)
+
+    def test_get_skipped_resources_deduplicates_and_returns_empty(self):
+        scheduler = KubernetesScheduler()
+        scheduler.record_skipped_nodepool(
+            "pool-a",
+            "Skipping nodepool 'pool-a' because the 4x4x4 "
+            "topology is currently unhealthy.",
+            ["n2", "n1", "n1"],
+        )
+        scheduler.node_skip_reasons = {
+            "n1": "Node has active accelerator workloads.",
+            "n3": "Node is NotReady.",
+        }
+
+        self.assertEqual(
+            scheduler.get_skipped_resources(),
+            {
+                "nodepools": {
+                    "pool-a": {
+                        "reason": (
+                            "Skipping nodepool 'pool-a' because the 4x4x4 "
+                            "topology is currently unhealthy."
+                        ),
+                        "nodes": ["n1", "n2"],
+                    }
+                },
+                "nodes": {"n3": "Node is NotReady."},
+            },
+        )
+
+        scheduler.skipped_nodepools = {}
+        scheduler.node_skip_reasons = {}
+        self.assertEqual(scheduler.get_skipped_resources(), {})
+
+    def test_discovery_gpu_missing_resource_preserved_across_repeated_calls(
+        self,
+    ):
+        good_gpu = {
+            "metadata": {
+                "name": "gpu-good",
+                "labels": {
+                    "cloud.google.com/gke-nodepool": "gpu-pool",
+                    "node.kubernetes.io/instance-type": "a3-highgpu-8g",
+                },
+            },
+            "status": {
+                "allocatable": {"nvidia.com/gpu": "8"},
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        }
+        bad_gpu = {
+            "metadata": {
+                "name": "gpu-missing",
+                "labels": {
+                    "cloud.google.com/gke-nodepool": "gpu-pool",
+                    "node.kubernetes.io/instance-type": "a3-highgpu-8g",
+                },
+            },
+            "status": {
+                "allocatable": {},
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        }
+        self.kube.add_object("", "nodes", good_gpu)
+        self.kube.add_object("", "nodes", bad_gpu)
+
+        scheduler = KubernetesScheduler()
+        with (
+            mock.patch.object(
+                scheduler, "_get_busy_nodes", return_value={"gpu-good"}
+            ),
+            mock.patch.object(
+                scheduler, "find_runs_targeting_nodes", return_value={}
+            ),
+        ):
+            self.assertEqual(scheduler.get_nodes_under_test(), [])
+            self.assertIn("gpu-missing", scheduler.node_skip_reasons)
+            self.assertIn("gpu-good", scheduler.node_skip_reasons)
+
+            # Simulate a second call after clearing _resolved_nodes;
+            # Discovery skip persists while availability skip clears when idle.
+            scheduler._resolved_nodes = None
+            with mock.patch.object(
+                scheduler, "_get_busy_nodes", return_value=set()
+            ):
+                self.assertEqual(scheduler.get_nodes_under_test(), ["gpu-good"])
+            self.assertIn("gpu-missing", scheduler.node_skip_reasons)
+            self.assertNotIn("gpu-good", scheduler.node_skip_reasons)
+
+    def test_discovery_tpu_pools_skipped_record_reason_and_all_nodes(self):
+        def _dyn(name, pool, pool_state):
+            node = _dynamic_tpu_node(name, "HEALTHY", pool_state=pool_state)
+            node["metadata"]["labels"]["cloud.google.com/gke-nodepool"] = pool
+            if pool_state is None:
+                node["metadata"]["labels"].pop(
+                    f"cloud.google.com/gke-tpu-partition-{SUPPORTED_DYNAMIC_SLICE_TOPOLOGY}-state",
+                    None,
+                )
+            return node
+
+        unhealthy_1 = _dyn("u1", "pool-unhealthy", "UNHEALTHY")
+        unhealthy_2 = _dyn("u2", "pool-unhealthy", "HEALTHY")
+        unsupported_1 = _dyn("s1", "pool-unsupported", None)
+        missing_topo = _tpu_node("m1", "pool-notopo")
+        for node in (unhealthy_1, unhealthy_2, unsupported_1, missing_topo):
+            self.kube.add_object("", "nodes", node)
+
+        scheduler = KubernetesScheduler()
+        scheduler._get_tpu_slices()
+
+        self.assertIn("pool-unhealthy", scheduler.skipped_nodepools)
+        reason, nodes = scheduler.skipped_nodepools["pool-unhealthy"]
+        self.assertIn("unhealthy", reason)
+        self.assertEqual(nodes, ["u1", "u2"])
+
+        self.assertIn("pool-unsupported", scheduler.skipped_nodepools)
+        reason, nodes = scheduler.skipped_nodepools["pool-unsupported"]
+        self.assertIn("unsupported", reason)
+        self.assertEqual(nodes, ["s1"])
+
+        self.assertIn("pool-notopo", scheduler.skipped_nodepools)
+        reason, nodes = scheduler.skipped_nodepools["pool-notopo"]
+        self.assertIn("cloud.google.com/gke-tpu-topology", reason)
+        self.assertEqual(nodes, ["m1"])
+
+    def test_availability_busy_cordoned_not_ready_and_chs_run_priority(self):
+        nodes = [
+            {
+                "metadata": {
+                    "name": "n-ok",
+                    "labels": {"cloud.google.com/gke-nodepool": "p"},
+                },
+                "status": {
+                    "allocatable": {"nvidia.com/gpu": "8"},
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                },
+            },
+            {
+                "metadata": {
+                    "name": "n-busy",
+                    "labels": {"cloud.google.com/gke-nodepool": "p"},
+                },
+                "status": {
+                    "allocatable": {"nvidia.com/gpu": "8"},
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                },
+            },
+            {
+                "metadata": {
+                    "name": "n-cordoned",
+                    "labels": {"cloud.google.com/gke-nodepool": "p"},
+                },
+                "spec": {"unschedulable": True},
+                "status": {
+                    "allocatable": {"nvidia.com/gpu": "8"},
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                },
+            },
+            {
+                "metadata": {
+                    "name": "n-notready",
+                    "labels": {"cloud.google.com/gke-nodepool": "p"},
+                },
+                "status": {
+                    "allocatable": {"nvidia.com/gpu": "8"},
+                    "conditions": [{"type": "Ready", "status": "False"}],
+                },
+            },
+            {
+                "metadata": {
+                    "name": "n-both",
+                    "labels": {"cloud.google.com/gke-nodepool": "p"},
+                },
+                "status": {
+                    "allocatable": {"nvidia.com/gpu": "8"},
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                },
+            },
+        ]
+        for n in nodes:
+            self.kube.add_object("", "nodes", n)
+
+        scheduler = KubernetesScheduler()
+        with (
+            mock.patch.object(
+                scheduler,
+                "_get_busy_nodes",
+                return_value={"n-busy", "n-both"},
+            ),
+            mock.patch.object(
+                scheduler,
+                "find_runs_targeting_nodes",
+                return_value={"run-xyz": ["n-both"]},
+            ),
+        ):
+            self.assertEqual(scheduler.get_nodes_under_test(), ["n-ok"])
+
+        self.assertIn("workload", scheduler.node_skip_reasons["n-busy"].lower())
+        self.assertIn(
+            "cordoned", scheduler.node_skip_reasons["n-cordoned"].lower()
+        )
+        self.assertIn(
+            "notready", scheduler.node_skip_reasons["n-notready"].lower()
+        )
+        self.assertEqual(
+            scheduler.node_skip_reasons["n-both"],
+            "Targeted by CHS run 'run-xyz'.",
+        )
+
+    def test_availability_partially_busy_whole_slice_and_dynamic_pool(self):
+        # 1) require_whole_slices=True on static pool
+        for name in ("s1", "s2"):
+            node = _in_tpu_slice(_tpu_node(name, "static-pool"), "2x2")
+            node["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+            self.kube.add_object("", "nodes", node)
+        scheduler = KubernetesScheduler(nodepools="static-pool")
+        scheduler.require_whole_slices = True
+        with (
+            mock.patch.object(
+                scheduler, "_get_busy_nodes", return_value={"s2"}
+            ),
+            mock.patch.object(
+                scheduler, "find_runs_targeting_nodes", return_value={}
+            ),
+        ):
+            self.assertEqual(scheduler.get_nodes_under_test(), [])
+        self.assertIn("static-pool", scheduler.skipped_nodepools)
+        reason, nodes = scheduler.skipped_nodepools["static-pool"]
+        self.assertIn("s2", reason)
+        self.assertEqual(nodes, ["s1", "s2"])
+
+        # 2) require_whole_slices=False on dynamic pool
+        self.kube = install_fake_client(self)
+        for name in ("d1", "d2"):
+            node = _dynamic_tpu_node(name, "HEALTHY", pool_state="HEALTHY")
+            node["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+            self.kube.add_object("", "nodes", node)
+        dyn_scheduler = KubernetesScheduler(nodepools="dynpool")
+        dyn_scheduler.require_whole_slices = False
+        with (
+            mock.patch.object(
+                dyn_scheduler, "_get_busy_nodes", return_value={"d2"}
+            ),
+            mock.patch.object(
+                dyn_scheduler, "find_runs_targeting_nodes", return_value={}
+            ),
+        ):
+            self.assertEqual(dyn_scheduler.get_nodes_under_test(), [])
+        self.assertIn("dynpool", dyn_scheduler.skipped_nodepools)
+        reason, nodes = dyn_scheduler.skipped_nodepools["dynpool"]
+        self.assertIn("dynamic", reason.lower())
+        self.assertEqual(nodes, ["d1", "d2"])
+
+    def test_dynamic_slice_drop_failed_slices_records_pool_and_subslice_skips(
+        self,
+    ):
+        scheduler = KubernetesScheduler()
+        scheduler._tpu_slice_data = TpuSliceData(
+            pools={"pool-ok": ["n1"], "pool-bad": ["n2", "n3"]},
+            node_to_pool={"n1": "pool-ok", "n2": "pool-bad", "n3": "pool-bad"},
+            pool_to_topology={"pool-ok": "4x4x4", "pool-bad": "4x4x4"},
+        )
+        scheduler._resolved_nodes = ["n1", "n2", "n3", "sub-bad"]
+        scheduler._subslice_nodes = {"sub-bad"}
+        scheduler._slice_failure_reasons = {
+            "pool-bad": (
+                "Cannot provision a dynamic slice for 'pool-bad': its TPU "
+                "partition is held by an existing slice in state CREATING."
+            ),
+        }
+
+        scheduler._drop_failed_slices(
+            ["pool-bad", "sub-bad"],
+            {
+                "pool-ok": ["n1"],
+                "pool-bad": ["n2", "n3"],
+                "sub-bad": ["sub-bad"],
+            },
+        )
+
+        self.assertEqual(scheduler._resolved_nodes, ["n1"])
+        self.assertIn("pool-bad", scheduler.skipped_nodepools)
+        reason, nodes = scheduler.skipped_nodepools["pool-bad"]
+        self.assertIn("CREATING", reason)
+        self.assertEqual(nodes, ["n2", "n3"])
+        self.assertIn("sub-bad", scheduler.node_skip_reasons)
+        self.assertIn(
+            DYNAMIC_SINGLE_HOST_TOPOLOGY,
+            scheduler.node_skip_reasons["sub-bad"],
+        )
+
+    def test_nodes_flag_scopes_skip_reasons_and_never_marks_tested_node_skipped(
+        self,
+    ):
+        good_gpu = {
+            "metadata": {
+                "name": "gpu-good",
+                "labels": {
+                    "cloud.google.com/gke-nodepool": "gpu-pool",
+                    "node.kubernetes.io/instance-type": "a3-highgpu-8g",
+                },
+            },
+            "status": {
+                "allocatable": {"nvidia.com/gpu": "8"},
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        }
+        broken_gpu = {
+            "metadata": {
+                "name": "gpu-broken",
+                "labels": {
+                    "cloud.google.com/gke-nodepool": "gpu-pool",
+                    "node.kubernetes.io/instance-type": "a3-highgpu-8g",
+                },
+            },
+            "status": {
+                "allocatable": {},
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        }
+        unrelated_tpu = _tpu_node("tpu-notopo", "pool-notopo")
+        for node in (good_gpu, broken_gpu, unrelated_tpu):
+            self.kube.add_object("", "nodes", node)
+
+        # Targeting --nodes gpu-good must not leak unrelated skips.
+        scheduler = KubernetesScheduler(nodes="gpu-good")
+        with (
+            mock.patch.object(scheduler, "_get_busy_nodes", return_value=set()),
+            mock.patch.object(
+                scheduler, "find_runs_targeting_nodes", return_value={}
+            ),
+        ):
+            self.assertEqual(scheduler.get_nodes_under_test(), ["gpu-good"])
+        self.assertEqual(scheduler.node_skip_reasons, {})
+        self.assertEqual(scheduler.skipped_nodepools, {})
+
+        # Targeting --nodes gpu-broken must never mark a tested node as skipped.
+        scheduler_broken = KubernetesScheduler(nodes="gpu-broken")
+        with (
+            mock.patch.object(
+                scheduler_broken, "_get_busy_nodes", return_value=set()
+            ),
+            mock.patch.object(
+                scheduler_broken, "find_runs_targeting_nodes", return_value={}
+            ),
+        ):
+            valid = scheduler_broken.get_nodes_under_test()
+        self.assertEqual(valid, ["gpu-broken"])
+        self.assertNotIn("gpu-broken", scheduler_broken.node_skip_reasons)
+
+    def test_discovery_gpu_skip_reason_is_identical_across_nodes_for_grouping(
+        self,
+    ):
+        for idx, name in enumerate(("gpu-bad-1", "gpu-bad-2"), start=1):
+            self.kube.add_object(
+                "",
+                "nodes",
+                {
+                    "metadata": {
+                        "name": name,
+                        "labels": {
+                            "cloud.google.com/gke-nodepool": "gpu-pool",
+                            "node.kubernetes.io/instance-type": "a3-highgpu-8g",
+                        },
+                        "annotations": {
+                            "container.googleapis.com/instance_id": f"900{idx}",
+                        },
+                    },
+                    "status": {
+                        "allocatable": {},
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                    },
+                },
+            )
+
+        scheduler = KubernetesScheduler()
+        scheduler._fetch_raw_node_resources()
+
+        self.assertEqual(
+            scheduler.node_skip_reasons["gpu-bad-1"],
+            scheduler.node_skip_reasons["gpu-bad-2"],
+        )
+        self.assertNotIn("gpu-bad-1", scheduler.node_skip_reasons["gpu-bad-1"])
+        self.assertNotIn("gpu-bad-2", scheduler.node_skip_reasons["gpu-bad-2"])
+        self.assertEqual(scheduler.node_to_instance_id["gpu-bad-1"], "9001")
+        self.assertEqual(scheduler.node_to_instance_id["gpu-bad-2"], "9002")
 
 
 if __name__ == "__main__":

@@ -1357,6 +1357,51 @@ class TestPdfBillOfHealth(unittest.TestCase):
             "hardware_ids.json"
         ]
 
+    def test_write_hardware_inventory_includes_skipped_nodes_in_host_metadata(
+        self,
+    ):
+        sched = KubernetesScheduler()
+        sched.record_skipped_nodes(["n-busy"], "Node has active workloads.")
+        sched.record_skipped_nodepool(
+            "pool-bad", "Slice unhealthy.", ["n-pool-0"]
+        )
+        with (
+            mock.patch.object(
+                sched,
+                "get_accelerator_ids",
+                return_value={
+                    "n-0": ["c0"],
+                    "n-busy": ["c1"],
+                    "n-pool-0": ["c2"],
+                },
+            ) as mock_ids,
+            mock.patch.object(
+                sched,
+                "get_host_metadata",
+                return_value={
+                    "n-0": {"nodepool": "pool-ok"},
+                    "n-busy": {"nodepool": "pool-busy"},
+                    "n-pool-0": {"nodepool": "pool-bad"},
+                },
+            ) as mock_meta,
+            mock.patch.object(
+                sched, "get_tpu_slices_tested", return_value=[]
+            ) as mock_slices,
+        ):
+            sched.write_hardware_inventory(str(self.tmp_path), ["n-0"])
+
+        mock_ids.assert_called_once_with(["n-0", "n-busy", "n-pool-0"])
+        mock_slices.assert_called_once_with(["n-0"])
+        mock_meta.assert_called_once_with(["n-0", "n-busy", "n-pool-0"])
+        written_ids = json.loads(
+            (self.tmp_path / "hardware_ids.json").read_text()
+        )
+        assert written_ids["n-busy"] == ["c1"]
+        assert written_ids["n-pool-0"] == ["c2"]
+        written = json.loads((self.tmp_path / "host_metadata.json").read_text())
+        assert written["n-busy"]["nodepool"] == "pool-busy"
+        assert written["n-pool-0"]["nodepool"] == "pool-bad"
+
     def test_bar_chart_draws_values_for_wide_numbers_on_dense_subblock(self):
         nodes = [f"n{i:02d}" for i in range(16)]
         four_digit = [
@@ -1906,3 +1951,388 @@ class TestPdfBillOfHealth(unittest.TestCase):
             [notes_chart], lambda _p, _n, _t: None, "chart-wrap"
         )
         assert pdf_bytes.startswith(b"%PDF-1.4")
+
+    def test_skipped_resources_omitted_when_empty(self):
+        """Legacy BoH without skipped entries has only healthy tested hosts."""
+        boh = _new_boh("pdf-no-skip", "ct6e-standard-4t")
+        res = _add_result(boh, "tpu-hbm", ["node-0"], test_level="check")
+        _add_gte_metric(res, "Bandwidth (median)", 1100.0, 1000.0)
+
+        rep = builder.build_report(boh, {"node-0": ["c0"]}, [])
+        assert [r.name for s in rep.sections for r in s.hosts] == ["node-0"]
+        assert rep.sections[0].hosts[0].status == "HEALTHY"
+        assert dict(rep.run_info)["Hosts"] == "1"
+
+    def test_skipped_resources_folded_into_incomplete_with_skipped_cells(self):
+        """Skipped hosts and 0-node pools show as INCOMPLETE / SKIPPED."""
+        boh = _new_boh("pdf-with-skip", "ct6e-standard-4t")
+        res = _add_result(boh, "tpu-hbm", ["tested-0"], test_level="check")
+        _add_gte_metric(res, "Bandwidth (median)", 1100.0, 1000.0)
+
+        sk_pool = _add_result(
+            boh,
+            "tpu-hbm",
+            ["pool-n0", "pool-n1"],
+            test_level="check",
+            status=pb.RESULT_STATUS_SKIPPED,
+        )
+        sk_pool.metadata.fields["nodepool"].string_value = "bad-pool"
+        sk_pool.metadata.fields[
+            "reason"
+        ].string_value = "Pool has 2/4 ready nodes"
+
+        empty_pool = _add_result(
+            boh,
+            "tpu-hbm",
+            ["empty-pool"],
+            test_level="check",
+            status=pb.RESULT_STATUS_SKIPPED,
+        )
+        empty_pool.metadata.fields["nodepool"].string_value = "empty-pool"
+        empty_pool.metadata.fields["reason"].string_value = "Wrong machine type"
+
+        for i in range(2):
+            sk_node = _add_result(
+                boh,
+                "tpu-hbm",
+                [f"solo-n{i}"],
+                test_level="check",
+                status=pb.RESULT_STATUS_SKIPPED,
+            )
+            sk_node.metadata.fields["reason"].string_value = "Node cordoned"
+
+        host_meta = {
+            "tested-0": {"nodepool": "good-pool"},
+            "solo-n0": {"nodepool": "other-pool"},
+        }
+        rep = builder.build_report(
+            boh, {"tested-0": ["c0"]}, [], host_metadata=host_meta
+        )
+
+        # No synthetic "skipped" test column; only real tests appear.
+        assert [t.name for t in rep.tests] == ["tpu-hbm (check)"]
+        hosts_by_name = {r.name: r for s in rep.sections for r in s.hosts}
+        assert set(hosts_by_name) == {
+            "tested-0",
+            "pool-n0",
+            "pool-n1",
+            "nodepool: empty-pool",
+            "solo-n0",
+            "solo-n1",
+        }
+        run_info = dict(rep.run_info)
+        assert run_info["Hosts"] == "5"
+        assert run_info["Tested hosts"] == "1"
+        assert run_info["Skipped hosts"] == "4"
+        assert "Skipped nodepools" not in run_info
+        assert hosts_by_name["tested-0"].status == "HEALTHY"
+        assert hosts_by_name["pool-n0"].pool == "bad-pool"
+        assert hosts_by_name["pool-n1"].pool == "bad-pool"
+        assert hosts_by_name["nodepool: empty-pool"].pool == ""
+        assert hosts_by_name["solo-n0"].pool == "other-pool"
+        for name in (
+            "pool-n0",
+            "pool-n1",
+            "nodepool: empty-pool",
+            "solo-n0",
+            "solo-n1",
+        ):
+            row = hosts_by_name[name]
+            assert row.status == "INCOMPLETE"
+            assert [p.text for p in row.cells[0]] == ["SKIPPED"]
+            assert row.cells[0][0].label == row.label
+            assert row.cells[0][0].degraded is False
+
+        for chart in rep.sections[0].charts:
+            skipped_pts = [p for p in chart.points if p.text == "SKIPPED"]
+            assert skipped_pts
+            assert all(not p.degraded for p in skipped_pts)
+
+        # When tested hosts are in a slice section, skipped-only Hosts must not
+        # emit empty charts.
+        sliced_rep = builder.build_report(
+            boh,
+            {"tested-0": ["c0"]},
+            [{"topology": "2x2", "nodes": ["tested-0"]}],
+            host_metadata=host_meta,
+        )
+        hosts_sec = next(s for s in sliced_rep.sections if s.title == "Hosts")
+        assert hosts_sec.charts == []
+
+        pdf_bytes, text = _render_and_validate(
+            self.tmp_path,
+            boh,
+            {"tested-0": ["c0"]},
+            [],
+            host_meta,
+            name="skipped.pdf",
+        )
+        assert pdf_bytes.startswith(b"%PDF-1.4")
+        if text:
+            assert "INCOMPLETE" in text
+            assert "SKIPPED" in text
+
+    def test_all_skipped_boh_renders_skipped_cells_in_pdf(self):
+        """An all-skipped BoH still renders SKIPPED test cells in PDF."""
+        boh = _new_boh("pdf-all-skipped", "ct6e-standard-4t")
+        sk = _add_result(
+            boh,
+            "pre-flight",
+            ["solo-0"],
+            test_level="",
+            status=pb.RESULT_STATUS_SKIPPED,
+        )
+        sk.metadata.fields["reason"].string_value = "Node is cordoned."
+
+        rep = builder.build_report(boh, {}, [])
+        assert [t.name for t in rep.tests] == ["pre-flight"]
+        row = rep.sections[0].hosts[0]
+        assert row.name == "solo-0"
+        assert row.status == "INCOMPLETE"
+        assert [p.text for p in row.cells[0]] == ["SKIPPED"]
+        assert row.cells[0][0].degraded is False
+
+    def test_pdf_details_excludes_skipped_hosts(self):
+        """Plugin PDF detail tables (e.g. tpu-maxtext) exclude skipped hosts."""
+        boh = _new_boh("pdf-maxtext-skipped", "tpu7x-standard-4t")
+        ok = _add_result(
+            boh,
+            "tpu-maxtext",
+            ["tested-0"],
+            test_level="multi-host",
+            status=pb.RESULT_STATUS_SUCCESS,
+        )
+        m = ok.metrics.add(key="node_verdict")
+        m.value.string_value = "HEALTHY"
+        m.metadata.fields["node"].string_value = "tested-0"
+
+        sk = _add_result(
+            boh,
+            "tpu-maxtext",
+            ["skipped-0"],
+            test_level="multi-host",
+            status=pb.RESULT_STATUS_SKIPPED,
+        )
+        sk.metadata.fields["reason"].string_value = "Node is cordoned."
+
+        rep = builder.build_report(
+            boh, {"tested-0": ["c0"], "skipped-0": ["c1"]}, []
+        )
+        assert rep.details
+        verdict_table = next(
+            t for t in rep.details[0].tables if t.title == "Verdict per Host"
+        )
+        nodes_in_table = [row[0] for row in verdict_table.rows]
+        assert nodes_in_table == ["tested-0"]
+
+    def test_skipped_counts_agree_across_outputs_and_infra_ids(self):
+        """Summary, CLI, HTML, PDF, and --only-infra-id agree on host counts."""
+        import io
+        import re
+        from google.protobuf.json_format import MessageToJson
+        from rich.console import Console
+        from chs.core.summary_aggregator import aggregate_boh_summary
+        from chs.results_viewer import ResultsViewer
+
+        def _assert_counts(
+            boh: pb.BillOfHealth,
+            hw_ids: dict[str, list[str]],
+            tpu_slices: list[dict],
+            expected_total: int,
+            expected_tested: int,
+            expected_skipped: int,
+            *,
+            infra_ids: bool = False,
+        ) -> None:
+            summary = aggregate_boh_summary(boh)
+            assert summary is not None
+            assert summary.total_nodes == expected_total
+            assert summary.skipped_nodes == expected_skipped
+            assert summary.total_nodes - summary.skipped_nodes == (
+                expected_tested
+            )
+
+            boh_file = self.tmp_path / f"{boh.report_id}_{infra_ids}.json"
+            boh_file.write_text(
+                MessageToJson(boh, preserving_proto_field_name=True)
+            )
+            viewer = ResultsViewer(str(boh_file))
+            buf = io.StringIO()
+            viewer.console = Console(file=buf, force_terminal=False, width=200)
+            viewer.show_summary_and_details()
+            m = re.search(
+                r"Nodes under test: (\d+) nodes"
+                r"(?: \((\d+) tested, (\d+) skipped\))?",
+                buf.getvalue(),
+            )
+            assert m, buf.getvalue()
+            cli_total = int(m.group(1))
+            cli_tested = int(m.group(2)) if m.group(2) else cli_total
+            cli_skipped = int(m.group(3)) if m.group(3) else 0
+            assert (cli_total, cli_tested, cli_skipped) == (
+                expected_total,
+                expected_tested,
+                expected_skipped,
+            )
+
+            html_sum = HtmlReportGenerator().generate_report_data(boh)[
+                "summary"
+            ]
+            assert html_sum["total_nodes"] == expected_total
+            assert (
+                html_sum["healthy_count"]
+                + html_sum["degraded_count"]
+                + html_sum["potentially_degraded_count"]
+                + html_sum["missing_metrics_count"]
+            ) == expected_total
+
+            rep = builder.build_report(
+                boh, hw_ids, tpu_slices, infra_ids=infra_ids
+            )
+            ri = dict(rep.run_info)
+            pdf_total = int(ri["Hosts"])
+            pdf_tested = int(ri.get("Tested hosts", pdf_total))
+            pdf_skipped = int(ri.get("Skipped hosts", 0))
+            assert (pdf_total, pdf_tested, pdf_skipped) == (
+                expected_total,
+                expected_tested,
+                expected_skipped,
+            )
+
+        # 1. Mixed multi-test + skipped nodes + skipped pool + 0-node pool.
+        mixed = _new_boh("inv-mixed", "tpu7x-standard-4t")
+        for test_name in ("tpu-info", "tpu-mxu-gemm", "tpu-maxtext"):
+            res_ok = _add_result(mixed, test_name, ["n-ok-1", "n-ok-2"])
+            res_ok.metrics.add(key="score").value.number_value = 100.0
+            sk_nodes = _add_result(
+                mixed,
+                test_name,
+                ["n-busy-1", "n-busy-2"],
+                status=pb.RESULT_STATUS_SKIPPED,
+            )
+            sk_nodes.metadata.fields["reason"].string_value = "Busy."
+            sk_pool = _add_result(
+                mixed,
+                test_name,
+                ["n-pool-1", "n-pool-2"],
+                status=pb.RESULT_STATUS_SKIPPED,
+            )
+            sk_pool.metadata.fields["nodepool"].string_value = "pool-bad"
+            sk_pool.metadata.fields["reason"].string_value = "Unhealthy."
+            sk_empty = _add_result(
+                mixed,
+                test_name,
+                ["empty-pool"],
+                status=pb.RESULT_STATUS_SKIPPED,
+            )
+            sk_empty.metadata.fields["nodepool"].string_value = "empty-pool"
+            sk_empty.metadata.fields["reason"].string_value = "0 nodes."
+
+        hw_mixed = {
+            n: [f"{n}-c0", f"{n}-c1"]
+            for n in (
+                "n-ok-1",
+                "n-ok-2",
+                "n-busy-1",
+                "n-busy-2",
+                "n-pool-1",
+                "n-pool-2",
+            )
+        }
+        slices_mixed = [{"topology": "2x2x1", "nodes": ["n-ok-1", "n-ok-2"]}]
+
+        # 2. All-skipped BoH.
+        all_skip = _new_boh("inv-all-skip", "tpu7x-standard-4t")
+        sk = _add_result(
+            all_skip,
+            "pre-flight",
+            ["n-s1", "n-s2"],
+            status=pb.RESULT_STATUS_SKIPPED,
+        )
+        sk.metadata.fields["reason"].string_value = "Cordoned."
+
+        # 3. Overlapping node (tested on one test, skipped on another).
+        overlap = _new_boh("inv-overlap", "tpu7x-standard-4t")
+        res_ov = _add_result(overlap, "tpu-info", ["n-1", "n-2"])
+        res_ov.metrics.add(key="score").value.number_value = 100.0
+        sk_ov = _add_result(
+            overlap,
+            "tpu-mxu-gemm",
+            ["n-2", "n-3"],
+            status=pb.RESULT_STATUS_SKIPPED,
+        )
+        sk_ov.metadata.fields["reason"].string_value = "Busy."
+
+        # 4. Only a 0-node skipped pool.
+        only_empty = _new_boh("inv-empty-pool", "tpu7x-standard-4t")
+        sk_ep = _add_result(
+            only_empty,
+            "pre-flight",
+            ["empty-pool"],
+            status=pb.RESULT_STATUS_SKIPPED,
+        )
+        sk_ep.metadata.fields["nodepool"].string_value = "empty-pool"
+        sk_ep.metadata.fields["reason"].string_value = "0 nodes."
+
+        scenarios = [
+            ("mixed", mixed, hw_mixed, slices_mixed, 6, 2, 4, True),
+            (
+                "all_skipped",
+                all_skip,
+                {"n-s1": ["c1"], "n-s2": ["c2"]},
+                [],
+                2,
+                0,
+                2,
+                True,
+            ),
+            (
+                "overlap",
+                overlap,
+                {"n-1": ["c1"], "n-2": ["c2"], "n-3": ["c3"]},
+                [],
+                3,
+                2,
+                1,
+                True,
+            ),
+            ("only_empty_pool", only_empty, {}, [], 0, 0, 0, False),
+        ]
+        for (
+            label,
+            boh,
+            hw_ids,
+            tpu_slices,
+            exp_total,
+            exp_tested,
+            exp_skipped,
+            check_infra,
+        ) in scenarios:
+            with self.subTest(scenario=label):
+                _assert_counts(
+                    boh,
+                    hw_ids,
+                    tpu_slices,
+                    exp_total,
+                    exp_tested,
+                    exp_skipped,
+                )
+                if check_infra:
+                    boh_red = pb.BillOfHealth()
+                    boh_red.CopyFrom(boh)
+                    pdf_gen = PdfReportGenerator(hw_ids, tpu_slices, {})
+                    pdf_gen.populate_entities(
+                        boh_red, machine_type="tpu7x-standard-4t"
+                    )
+                    red_gen = RambleManager._redact_for_infra_ids(
+                        boh_red, pdf_gen
+                    )
+                    _assert_counts(
+                        boh_red,
+                        red_gen.hardware_ids,
+                        red_gen.tpu_slices,
+                        exp_total,
+                        exp_tested,
+                        exp_skipped,
+                        infra_ids=True,
+                    )

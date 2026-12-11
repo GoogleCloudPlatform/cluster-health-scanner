@@ -1019,11 +1019,16 @@ def run_action(
                             scheduler_obj, tests, active_tests
                         )
                     )
+                    run_updates: dict[str, Any] = {}
+                    if skipped := scheduler_obj.get_skipped_resources():
+                        run_updates["skipped_resources"] = skipped
                     if dropped_tests:
                         # runs.json and the Bill of Health list the run's tests.
-                        ramble_manager.update_run_entry(
+                        run_updates.update(
                             {"tests": tests, "active_tier_tests": active_tests}
                         )
+                    if run_updates:
+                        ramble_manager.update_run_entry(run_updates)
 
                 ramble_manager.create_workspace()
 
@@ -1952,7 +1957,9 @@ def run(
                     "No target flags were provided, and the cluster "
                     "currently has no nodes available for testing."
                 )
-            raise ex.NoNodesProvidedException(error_msg)
+            raise ex.NoNodesProvidedException(
+                f"{error_msg}{scheduler_obj.format_skipped_summary()}"
+            )
 
         detected_machine_types = scheduler_obj.detect_nodes_hardware(
             resolved_raw_nodes
@@ -2191,10 +2198,7 @@ def run(
                 )
 
     if not nodes_under_test:
-        reasons = "".join(
-            f" Skipped node '{node}': {reason}"
-            for node, reason in scheduler_obj.node_skip_reasons.items()
-        )
+        reasons = scheduler_obj.format_skipped_summary()
         raise ex.NoNodesProvidedException(
             f"No valid nodes remain available for testing.{reasons}"
         )
