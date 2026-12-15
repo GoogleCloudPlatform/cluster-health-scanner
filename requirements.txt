@@ -1070,7 +1070,6 @@ jaxlib==0.12.0 ; python_full_version < '3.13' and platform_machine == 'x86_64' a
     # via
     #   accelerator-microbenchmarks
     #   jax
-    #   tpu-sync-jax
 jsonschema==4.26.0 \
     --hash=sha256:0c26707e2efad8aa1bfc5b7ce170f3fccc2e4918ff85989ba9ffa9facb2be326 \
     --hash=sha256:d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce
@@ -1234,9 +1233,7 @@ libtpu==0.0.50 ; python_full_version < '3.13' and platform_machine == 'x86_64' a
     --hash=sha256:b5e382937a33a42972e5b6ff228ad5467314ae40483c82c205f48649a7643706 \
     --hash=sha256:bf232c6bd854570946262df6ebd381e5f709a91752c4d6433578f423595fcf5c \
     --hash=sha256:c7d19d91d499bec6d71833cb64453921557b3608f4c1321d8aabca9f6b0b6166
-    # via
-    #   jax
-    #   tpu-sync-jax
+    # via jax
 markdown-it-py==4.2.0 \
     --hash=sha256:04a21681d6fbb623de53f6f364d352309d4094dd4194040a10fd51833e418d49 \
     --hash=sha256:9f7ebbcd14fe59494226453aed97c1070d83f8d24b6fc3a3bcf9a38092641c4a
@@ -2287,8 +2284,10 @@ six==1.17.0 \
 tpu-info==0.7.1 ; python_full_version < '3.13' and platform_machine == 'x86_64' and sys_platform == 'linux' \
     --hash=sha256:672478c36b7bce4e17b66d5f1b3aa517379903f6d6f4df6338be3287f7c70742
     # via tpu-sync-jax
-tpu-sync-jax==0.0.1.dev20261022073132 ; python_full_version < '3.13' and platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:b656ea92ffa3c2176a282db0f395f6a54d90626ccb730fb265447554d149b1fe
+tpu-sync-jax==0.1.1 ; python_full_version < '3.13' and platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:633b8df7a6bd1e655b7b084391b0e51307dc2484227326c6dda4afd1b550c6e5 \
+    --hash=sha256:f2298317e957aeb1e8128538fb9aa2d0a9022b0507cd11985d1a5ed237374411 \
+    --hash=sha256:f4c436673bd383a793858a347c6dc1d8b48f47f5f74e76c3e65cfcc87eebc7eb
     # via accelerator-microbenchmarks
 tqdm==4.70.1 \
     --hash=sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73 \

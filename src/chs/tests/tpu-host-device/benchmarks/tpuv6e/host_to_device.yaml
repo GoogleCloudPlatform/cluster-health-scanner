@@ -21,4 +21,4 @@ benchmark:
     num_runs: 20
     dtype: float32
     transfer_backend: tpu_sync
-    data_size_mib: 8192
+    data_size: 8192MiB

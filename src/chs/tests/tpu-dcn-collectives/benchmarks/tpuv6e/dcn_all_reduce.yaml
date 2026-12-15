@@ -14,10 +14,11 @@
 
 # Based on TPUMS configs/v6e/2x2/dcn_all_reduce.yaml at the commit CHS pins,
 # with 20 timed runs instead of 300:
-# https://github.com/AI-Hypercomputer/accelerator-microbenchmarks/blob/0207c5b9bfb1269648646e3e5f018c3af02fac00/configs/v6e/2x2/dcn_all_reduce.yaml
+# https://github.com/AI-Hypercomputer/accelerator-microbenchmarks/blob/ba111d9ae4d89c79125ce4a5a4cf54335cf4c09d/configs/v6e/2x2/dcn_all_reduce.yaml
 benchmark:
   name: dcn_all_reduce
-  xprof_timing: false
+  xprof_timing: true
+  xprof_device_timing_aggregation: local_slowest_per_step
   params:
     warmup_tries: 20
     num_runs: 20

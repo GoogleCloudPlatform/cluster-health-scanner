@@ -108,9 +108,18 @@ class TpuDcnCollectives(ExecutableApplication):
 
     figure_of_merit(
         "Bandwidth per host (median)",
+        fom_regex=r".*Success \[\d+/\d+\] dcn_all_reduce\. Metrics: .*'xprof_bandwidth_per_host_gbps': (?:np\.float64\()?(?P<bandwidth>\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\)?",
+        group_name="bandwidth",
+        units="Gbps",
+        contexts=["params"],
+    )
+
+    figure_of_merit(
+        "Wall-clock Bandwidth per host (median)",
         fom_regex=r".*Success \[\d+/\d+\] dcn_all_reduce\. Metrics: .*'wall_clock_bandwidth_per_host_gbps': (?:np\.float64\()?(?P<bandwidth>\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\)?",
         group_name="bandwidth",
         units="Gbps",
+        fom_type=FomType.INFO,
         contexts=["params"],
     )
 
@@ -134,7 +143,7 @@ class TpuDcnCollectives(ExecutableApplication):
 
     figure_of_merit(
         "Time Taken (median)",
-        fom_regex=r".*Success \[\d+/\d+\] dcn_all_reduce\. Metrics: .*'wall_clock_p50_ms': (?:np\.float64\()?(?P<time>\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\)?",
+        fom_regex=r".*Success \[\d+/\d+\] dcn_all_reduce\. Metrics: .*'xprof_p50_ms': (?:np\.float64\()?(?P<time>\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\)?",
         group_name="time",
         units="ms",
         fom_type=FomType.INFO,

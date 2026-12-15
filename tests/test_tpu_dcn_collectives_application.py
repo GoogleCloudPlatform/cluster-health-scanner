@@ -42,15 +42,24 @@ _SAMPLE_LOG = "\n".join(
         "'transfer_size_per_device_mib': 1024.0, 'replica_group_rank': 2, "
         "'wall_clock_p50_ms': 293.9589420000033, "
         "'wall_clock_bandwidth_per_host_gbps': 116.88618190767477, "
-        "'xprof_p50_ms': None}",
+        "'xprof_p50_ms': 292.41, 'xprof_bandwidth_per_host_gbps': 117.5}",
         "HOST node-b (pool-b, slice 1/2): Running [1/1] dcn_all_reduce "
         "(dim_1048576_op_sum)...",
         "HOST node-b (pool-b, slice 1/2): Success [1/1] dcn_all_reduce. "
         "Metrics: {'shard_size_mib': np.float64(2048.0), "
         "'transfer_size_per_device_mib': np.float64(2048.0), "
         "'wall_clock_p50_ms': np.float64(579.39), "
-        "'wall_clock_bandwidth_per_host_gbps': np.float64(1.186e+02)}",
+        "'wall_clock_bandwidth_per_host_gbps': np.float64(1.186e+02), "
+        "'xprof_p50_ms': np.float64(577.2), "
+        "'xprof_bandwidth_per_host_gbps': np.float64(1.19e+02)}",
     ]
+)
+# A host whose XProf trace had no steps reports no bandwidth.
+_NO_XPROF_LINE = (
+    "HOST node-c (pool-a, slice 0/2): Success [1/1] dcn_all_reduce. "
+    "Metrics: {'shard_size_mib': 1024.0, 'wall_clock_p50_ms': 294.0, "
+    "'wall_clock_bandwidth_per_host_gbps': 116.8, 'xprof_p50_ms': None, "
+    "'xprof_bandwidth_per_host_gbps': None}"
 )
 
 
@@ -117,17 +126,31 @@ class TestTpuDcnCollectivesApplication(unittest.TestCase):
         expected = {
             "Bandwidth per host (median)": (
                 "bandwidth",
+                ["117.5", "1.19e+02"],
+            ),
+            "Wall-clock Bandwidth per host (median)": (
+                "bandwidth",
                 ["116.88618190767477", "1.186e+02"],
             ),
             "Shard Size per Device": ("size", ["1024.0", "2048.0"]),
             "Transfer Size per Device": ("size", ["1024.0", "2048.0"]),
-            "Time Taken (median)": ("time", ["293.9589420000033", "579.39"]),
+            "Time Taken (median)": ("time", ["292.41", "577.2"]),
         }
         for name, (group, values) in expected.items():
             with self.subTest(fom=name):
                 fom = self.foms[name]
                 matches = self._matches(fom["fom_regex"])
                 self.assertEqual([m.group(group) for m in matches], values)
+
+    def test_a_host_without_xprof_steps_reports_no_bandwidth(self):
+        for name, matched in (
+            ("Bandwidth per host (median)", False),
+            ("Time Taken (median)", False),
+            ("Wall-clock Bandwidth per host (median)", True),
+        ):
+            with self.subTest(fom=name):
+                match = re.match(self.foms[name]["fom_regex"], _NO_XPROF_LINE)
+                self.assertEqual(matched, match is not None)
 
 
 class TestBenchmarkInputs(unittest.TestCase):
@@ -153,6 +176,12 @@ class TestBenchmarkInputs(unittest.TestCase):
                 benchmark = self.benchmark(rel_path)
                 params = benchmark["params"]
                 self.assertEqual("dcn_all_reduce", benchmark["name"])
+                self.assertTrue(benchmark["xprof_timing"])
+                # Each host reports its own slowest device per step.
+                self.assertEqual(
+                    "local_slowest_per_step",
+                    benchmark["xprof_device_timing_aggregation"],
+                )
                 self.assertNotIn("matrix_dim", params)
                 self.assertEqual("bfloat16", params["dtype"])
                 # Each device holds a (matrix_dim, 8, 128) bf16 array.

@@ -32,13 +32,13 @@ _SAMPLE_LOG = "\n".join(
         "HOST node-1: standalone_host_init: set TPU_HOST_BOUNDS=1,1,1",
         "HOST node-1: JAX devices: 8 (e.g. [TpuDevice(id=0, ...)]...)",
         "HOST node-1: Running [1/1] host_to_device "
-        "(tpu_sync_scope_host_idx_0_size_4096mib)...",
+        "(tpu_sync_scope_host_idx_0_size_4096MiB)...",
         "HOST node-1: Success [1/1] host_to_device. Metrics: "
         "{'num_devices': 8, 'wall_clock_p50_ms': 167.4, "
         "'wall_clock_bandwidth_per_device_gb_s': 25.6351543, "
         "'xprof_bandwidth_per_host_gb_s': 205.0812345}",
         "HOST node-1: Running [1/1] device_to_host "
-        "(tpu_sync_devall_size_4096mib)...",
+        "(tpu_sync_devall_size_4096MiB)...",
         "HOST node-1: Success [1/1] device_to_host. Metrics: "
         "{'num_devices': 8, 'wall_clock_p50_ms': 629.1, "
         "'wall_clock_bandwidth_per_device_gb_s': np.float64(6.82), "
@@ -150,20 +150,20 @@ class TestTpuHostDeviceApplication(unittest.TestCase):
                     "warmup_tries": 2,
                     "num_runs": 20,
                     "dtype": "float32",
-                    "data_size_mib": 4096,
+                    "data_size": "4096MiB",
                 },
                 None,
             ),
             (
                 "tpu7x/host_to_device.yaml",
                 "host_to_device",
-                {**tpu_sync_params, "data_size_mib": 16384},
+                {**tpu_sync_params, "data_size": "16384MiB"},
                 None,
             ),
             (
                 "tpuv6e/host_to_device.yaml",
                 "host_to_device",
-                {**tpu_sync_params, "data_size_mib": 8192},
+                {**tpu_sync_params, "data_size": "8192MiB"},
                 None,
             ),
             (
@@ -173,20 +173,20 @@ class TestTpuHostDeviceApplication(unittest.TestCase):
                     "warmup_tries": 2,
                     "num_runs": 20,
                     "dtype": "float32",
-                    "data_size_mib": 4096,
+                    "data_size": "4096MiB",
                 },
                 None,
             ),
             (
                 "tpu7x/device_to_host.yaml",
                 "device_to_host",
-                {**tpu_sync_params, "data_size_mib": 16384},
+                {**tpu_sync_params, "data_size": "16384MiB"},
                 None,
             ),
             (
                 "tpuv6e/device_to_host.yaml",
                 "device_to_host",
-                {**tpu_sync_params, "data_size_mib": 8192},
+                {**tpu_sync_params, "data_size": "8192MiB"},
                 None,
             ),
         ):
@@ -200,7 +200,7 @@ class TestTpuHostDeviceApplication(unittest.TestCase):
                     self.assertNotIn("sweep", cfg)
                 else:
                     self.assertEqual(
-                        {"data_size_mib": expected_sweep}, cfg["sweep"]
+                        {"data_size": expected_sweep}, cfg["sweep"]
                     )
 
 
