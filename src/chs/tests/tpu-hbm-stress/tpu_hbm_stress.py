@@ -95,28 +95,6 @@ def random_words_on_every_device(stream, num_words):
     )(stream)
 
 
-@jax.jit
-def _init_single_memory(key):
-    return jax.random.randint(
-        key, (NUM_ELEMENTS,), minval=0, maxval=2147483647, dtype=jnp.uint32
-    )
-
-
-def init_memory(key):
-    local_devices = jax.local_devices()
-    sharding = jax.sharding.NamedSharding(_local_mesh(), REPLICATED)
-    with jax.default_device(local_devices[0]):
-        a0 = _init_single_memory(key)
-        a_np = jax.device_get(a0)
-
-    shards = [a0] + [jax.device_put(a_np, d) for d in local_devices[1:]]
-    A = jax.make_array_from_single_device_arrays(
-        (NUM_ELEMENTS,), sharding, shards
-    )
-    jax.block_until_ready(A)
-    return A
-
-
 def init_regenerable_memory():
     A = random_words_on_every_device(BURN_DATA_STREAM, NUM_ELEMENTS)
     jax.block_until_ready(A)
@@ -144,21 +122,6 @@ def _hbm_burn_device_loop(a, num_iters):
 
 def compile_hbm_burn(a, num_iters):
     return _hbm_burn_device_loop.lower(a, num_iters).compile()
-
-
-@jax.jit
-def _hbm_checksum_single(a):
-    a_int64 = a.astype(jnp.int64)
-    return jnp.sum(a_int64 ^ jnp.roll(a_int64, shift=1), dtype=jnp.int64)
-
-
-def hbm_checksum(a):
-    return [_hbm_checksum_single(shard.data) for shard in a.addressable_shards]
-
-
-def checksums_match_device_0(burned):
-    checksums = jax.device_get(hbm_checksum(burned))
-    return all(checksum == checksums[0] for checksum in checksums)
 
 
 @functools.partial(jax.jit, static_argnames=("inverted",))
@@ -216,21 +179,15 @@ def capacity_walk():
     return count_mismatches_both_polarities(chunks, streams)
 
 
-def experimental_enabled():
-    return os.environ.get("CHS_EXPERIMENTAL") == "true"
-
-
 def main():
-    experimental = experimental_enabled()
     logging.info("Starting TPU HBM stress script...")
     logging.info(f"ACCELERATOR_TYPE: {accel_type}, Deduced P_STATE: {p_state}")
     logging.info(
         f"NUM_ELEMENTS={NUM_ELEMENTS} NUM_ITERATIONS_MEASURE={NUM_ITERATIONS_MEASURE}"
     )
-    if experimental:
-        logging.info(
-            f"HBM_BYTES_LIMIT={_hbm_bytes} WALK_CHUNKS={walk_chunk_count()}"
-        )
+    logging.info(
+        f"HBM_BYTES_LIMIT={_hbm_bytes} WALK_CHUNKS={walk_chunk_count()}"
+    )
     local_devices = jax.local_devices()
     node_name = os.environ.get("MY_NODE_NAME", "UnknownHost")
 
@@ -240,10 +197,7 @@ def main():
     )
 
     logging.info(f"NODE:{node_name} EVENT:WARMUP_START")
-    if experimental:
-        A_mem = init_regenerable_memory()
-    else:
-        A_mem = init_memory(jax.random.PRNGKey(DATA_SEED))
+    A_mem = init_regenerable_memory()
 
     warmup_burn = compile_hbm_burn(A_mem, NUM_ITERATIONS_WARMUP)
     measured_burn = compile_hbm_burn(A_mem, NUM_ITERATIONS_MEASURE)
@@ -265,18 +219,15 @@ def main():
     devices_per_chip = max(1, len(local_devices) // 4)
     chip_bandwidth = gb_per_second * devices_per_chip
 
-    if experimental:
-        burn_mismatches = count_mismatches_both_polarities(
-            [outputs], [BURN_DATA_STREAM]
-        )
-        del outputs
-        walk_mismatches = capacity_walk()
-        logging.info(
-            f"NODE:{node_name} EVENT:HBM_MISMATCHES BURN:{burn_mismatches} WALK:{walk_mismatches}"
-        )
-        sdc_detected = bool(burn_mismatches or walk_mismatches)
-    else:
-        sdc_detected = not checksums_match_device_0(outputs)
+    burn_mismatches = count_mismatches_both_polarities(
+        [outputs], [BURN_DATA_STREAM]
+    )
+    del outputs
+    walk_mismatches = capacity_walk()
+    logging.info(
+        f"NODE:{node_name} EVENT:HBM_MISMATCHES BURN:{burn_mismatches} WALK:{walk_mismatches}"
+    )
+    sdc_detected = bool(burn_mismatches or walk_mismatches)
 
     if sdc_detected:
         logging.error(

@@ -31,8 +31,10 @@ class Plugin(SlicePlugin):
     )
     long_description = (
         "Checks the bottlenecks of the High Bandwidth Memory (HBM) using rapid "
-        "integer operations to strictly measure maximum memory bandwidth and "
-        "validate data integrity."
+        "integer operations to strictly measure maximum memory bandwidth, "
+        "verifies the burned data against a regenerated copy in both "
+        "polarities, and walks the remaining HBM capacity to validate data "
+        "integrity."
     )
     application = "tpu-hbm-stress"
     default_workloads = ("stress",)

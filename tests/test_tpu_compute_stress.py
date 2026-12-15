@@ -62,7 +62,7 @@ def _run_main(
     device_kind="TPU7x",
     low_precision_phase=None,
     vector_phase=None,
-    experimental=True,
+    environment=None,
 ):
     low_precision_phase = low_precision_phase or MagicMock(
         return_value=(low_precision_results, _LOW_PRECISION_DISPATCHES)
@@ -70,10 +70,7 @@ def _run_main(
     vector_phase = vector_phase or MagicMock(
         return_value=(vector_results, _VECTOR_DISPATCHES)
     )
-    environment = {
-        "MY_NODE_NAME": node_name,
-        "CHS_EXPERIMENTAL": "true" if experimental else "false",
-    }
+    environment = {"MY_NODE_NAME": node_name, **(environment or {})}
     with (
         patch.dict(os.environ, environment),
         patch("tpu_compute_stress.logging.info") as mock_info,
@@ -116,12 +113,33 @@ def _assert_sdc_failure(test, mock_info, mock_error, node_name):
     )
 
 
+def _logged_events(mock_info, mock_error):
+    return [
+        event
+        for c in mock_info.call_args_list + mock_error.call_args_list
+        for event in re.findall(r"EVENT:(\w+)", c.args[0])
+    ]
+
+
 class TpuComputeStressMainTest(unittest.TestCase):
     def test_success_logs_pass(self):
         mock_info, mock_error, _ = _run_main("test-node")
 
         mock_info.assert_any_call("NODE:test-node EVENT:STRESS_PASS")
         mock_error.assert_not_called()
+
+    def test_every_phase_runs_regardless_of_chs_experimental(self):
+        for environment in ({}, {"CHS_EXPERIMENTAL": "false"}):
+            with self.subTest(environment=environment), patch.dict(os.environ):
+                os.environ.pop("CHS_EXPERIMENTAL", None)
+                mock_info, mock_error, low_precision_phase = _run_main(
+                    "test-node", environment=environment
+                )
+
+                low_precision_phase.assert_called_once()
+                events = _logged_events(mock_info, mock_error)
+                self.assertIn("LOW_PRECISION_END", events)
+                self.assertIn("VECTOR_END", events)
 
     def test_measure_end_reports_the_timed_loop(self):
         mock_info, _, _ = _run_main("test-node")
@@ -256,67 +274,6 @@ class TpuComputeStressMainTest(unittest.TestCase):
             "W1",
             tpu_compute_stress.jnp.int8,
             tpu_compute_stress.LOW_PRECISION_SECONDS,
-        )
-
-
-def _run_main_without_experimental(node_name, matmul_results=_MATCHING):
-    low_precision_phase = MagicMock()
-    vector_phase = MagicMock()
-    mock_info, mock_error, _ = _run_main(
-        node_name,
-        matmul_results=matmul_results,
-        low_precision_phase=low_precision_phase,
-        vector_phase=vector_phase,
-        experimental=False,
-    )
-    return mock_info, mock_error, low_precision_phase, vector_phase
-
-
-def _logged_events(mock_info, mock_error):
-    return [
-        event
-        for c in mock_info.call_args_list + mock_error.call_args_list
-        for event in re.findall(r"EVENT:(\w+)", c.args[0])
-    ]
-
-
-class TpuComputeStressWithoutExperimentalTest(unittest.TestCase):
-    def test_success_logs_measure_end_and_pass(self):
-        mock_info, mock_error, _, _ = _run_main_without_experimental(
-            "test-node"
-        )
-
-        self.assertEqual(
-            [
-                "INIT_START",
-                "WARMUP_START",
-                "MEASURE_START",
-                "MEASURE_END",
-                "STRESS_PASS",
-            ],
-            _logged_events(mock_info, mock_error),
-        )
-        mock_error.assert_not_called()
-
-    def test_skips_low_precision_and_vector_phases(self):
-        _, _, low_precision_phase, vector_phase = (
-            _run_main_without_experimental("test-node")
-        )
-
-        low_precision_phase.assert_not_called()
-        vector_phase.assert_not_called()
-
-    def test_matmul_mismatch_fails_without_measure_end(self):
-        mock_info, mock_error, _, _ = _run_main_without_experimental(
-            "test-node-sdc", matmul_results=_MISMATCHING
-        )
-
-        mock_error.assert_called_once_with(
-            "NODE:test-node-sdc EVENT:STRESS_FAIL. SDC (Bit flips) Detected"
-        )
-        self.assertEqual(
-            ["INIT_START", "WARMUP_START", "MEASURE_START", "STRESS_FAIL"],
-            _logged_events(mock_info, mock_error),
         )
 
 

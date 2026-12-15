@@ -25,8 +25,9 @@ class Plugin(SlicePlugin):
     )
     long_description = (
         "Maximizes the TPU's core math engines with intense, sustained matrix "
-        "multiplications to verify system-level computational stability and "
-        "expose any silent data corruption."
+        "multiplications, then drives the low-precision (FP8/INT8) and vector "
+        "units, comparing every chip's results to verify system-level "
+        "computational stability and expose any silent data corruption."
     )
     application = "tpu-compute-stress"
     default_workloads = ("stress",)

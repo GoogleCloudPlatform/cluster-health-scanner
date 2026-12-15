@@ -276,16 +276,6 @@ def phase_results_valid(node_name, phase, per_device_results):
     return not differing and not non_finite
 
 
-def matmul_results_match(per_device_results):
-    cpu_outputs = np.asarray(jax.device_get(per_device_results))
-    baseline = cpu_outputs[0]
-    return all(np.array_equal(output, baseline) for output in cpu_outputs)
-
-
-def experimental_enabled():
-    return os.environ.get("CHS_EXPERIMENTAL") == "true"
-
-
 def report_results(node_name, results_valid, duration, tflops_per_core):
     if results_valid:
         logging.info(
@@ -375,12 +365,9 @@ def main():
     total_flops = total_flops_per_loop * NUM_ITERATIONS_MEASURE
     tflops_per_core = (total_flops / duration) / (1e12)
 
-    if experimental_enabled():
-        results_valid = stress_other_units_and_check_results(
-            node_name, local_devices[0].device_kind, A_stack, W1_stack, outputs
-        )
-    else:
-        results_valid = matmul_results_match(outputs)
+    results_valid = stress_other_units_and_check_results(
+        node_name, local_devices[0].device_kind, A_stack, W1_stack, outputs
+    )
     report_results(node_name, results_valid, duration, tflops_per_core)
 
 
