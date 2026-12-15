@@ -70,6 +70,8 @@ exclude = [
 
     # Auto-generated files
     "*_pb2.py",
+
+    "src/chs/tests/tpu-maxtext/core",
 ]
 
 # Same as Black.
