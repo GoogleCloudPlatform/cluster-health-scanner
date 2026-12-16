@@ -21,8 +21,8 @@ import sys
 import pytest
 
 from chs import tpu_runtime_versions
+from chs.core.hardware_ids import AcceleratorIds
 from chs.core.report_data import NodeStatus
-from chs.pdf_generator.hardware_ids import AcceleratorIds
 from chs.protos import bill_of_health_pb2 as pb
 from tests.integration.mocks.mock_utils import (
     PodAction,
