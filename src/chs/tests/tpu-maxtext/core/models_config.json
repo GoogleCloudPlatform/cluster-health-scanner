@@ -1,0 +1,65 @@
+{
+  "platform": "tpu7x-standard-4t",
+  "libtpu_init_args": "--xla_tpu_dvfs_p_state=3",
+  "thresholds": {
+    "slow_tpu_zscore_threshold": 10.0,
+    "slow_tpu_min_percent": 50.0,
+    "slow_tpu_min_slow_models": 2,
+    "warmup_steps_to_drop": 3,
+    "min_steps_required": 10
+  },
+  "models": [
+    {
+      "name": "qwen3-vl-4b",
+      "args": {
+        "model_name": "qwen3-vl-4b",
+        "dataset_type": "synthetic",
+        "enable_checkpointing": false,
+        "override_model_config": true,
+        "scan_layers": false,
+        "steps": 20,
+        "per_device_batch_size": 24,
+        "max_target_length": 2048
+      }
+    },
+    {
+      "name": "qwen3.5-9b",
+      "args": {
+        "model_name": "qwen3.5-9b",
+        "dataset_type": "synthetic",
+        "enable_checkpointing": false,
+        "override_model_config": true,
+        "tokenizer_type": "sentencepiece",
+        "steps": 20,
+        "per_device_batch_size": 21,
+        "max_target_length": 2048
+      }
+    },
+    {
+      "name": "weaver-mini",
+      "args": {
+        "model_name": "weaver-mini",
+        "dataset_type": "synthetic",
+        "enable_checkpointing": false,
+        "override_model_config": true,
+        "scan_layers": false,
+        "steps": 20,
+        "per_device_batch_size": 19,
+        "max_target_length": 2048
+      }
+    },
+    {
+      "name": "weaver-max",
+      "args": {
+        "model_name": "weaver-max",
+        "dataset_type": "synthetic",
+        "enable_checkpointing": false,
+        "override_model_config": true,
+        "scan_layers": false,
+        "steps": 20,
+        "per_device_batch_size": 4,
+        "max_target_length": 2048
+      }
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "platform": "tpu7x-standard-4t",
+  "dvfs_p_state": 3,
+  "baselines": {
+    "qwen3-vl-4b": {
+      "mean_step_time_secs": 4.1420,
+      "stdev_step_time_secs": 0.0112
+    },
+    "qwen3.5-9b": {
+      "mean_step_time_secs": 7.1121,
+      "stdev_step_time_secs": 0.0356
+    },
+    "weaver-mini": {
+      "mean_step_time_secs": 4.5686,
+      "stdev_step_time_secs": 0.0118
+    },
+    "weaver-max": {
+      "mean_step_time_secs": 4.7279,
+      "stdev_step_time_secs": 0.0111
+    }
+  }
+}
