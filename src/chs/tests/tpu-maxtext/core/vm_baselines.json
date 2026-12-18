@@ -1,4 +1,5 @@
 {
+  "note": "These baselines are for diagnosing slow TPUs only and should not be used as reference numbers for model performance or optimization.",
   "platform": "tpu7x-standard-4t",
   "dvfs_p_state": 3,
   "baselines": {
