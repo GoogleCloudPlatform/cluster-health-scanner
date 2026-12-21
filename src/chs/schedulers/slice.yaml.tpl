@@ -5,5 +5,4 @@ metadata:
 spec:
   type: {tpu_type}
   topology: {shape}
-  partitionIds:
-    - {partition_id}
+  partitionIds: []

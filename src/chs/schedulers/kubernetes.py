@@ -436,6 +436,22 @@ def _object_names(objects: list[dict]) -> list[str]:
     return [name for name in names if name]
 
 
+def superslice_topology(num_cubes: int) -> str:
+    """Returns the most compact 3D TPU topology for num_cubes 4x4x4 cubes."""
+    if num_cubes < 1:
+        raise ValueError(f"num_cubes must be >= 1, got {num_cubes}")
+    best = (num_cubes, 1, 1)
+    for a in range(1, math.isqrt(num_cubes) + 1):
+        if num_cubes % a:
+            continue
+        rem = num_cubes // a
+        for b in range(a, math.isqrt(rem) + 1):
+            if rem % b == 0:
+                best = min(best, (rem // b, b, a))
+    c, b, a = best
+    return f"{4 * a}x{4 * b}x{4 * c}"
+
+
 def _slice_name(slice_key: str) -> str:
     """Returns a unique Slice name within the GKE Slice name length limit.
 
@@ -498,7 +514,7 @@ def _record_subslice_node(
         data.single_host_slices[node_name] = SliceSpec(
             accelerator=labels.get(_TPU_ACCELERATOR_LABEL, ""),
             topology=DYNAMIC_SINGLE_HOST_TOPOLOGY,
-            partition_id=partition_id,
+            partition_ids=(partition_id,),
         )
 
 
@@ -636,7 +652,7 @@ class SliceSpec:
 
     accelerator: str
     topology: str
-    partition_id: str
+    partition_ids: tuple[str, ...]
 
 
 @dataclass
@@ -2993,7 +3009,7 @@ class KubernetesScheduler(BaseScheduler):
             return SliceSpec(
                 accelerator=data.pool_to_accelerator.get(slice_key, ""),
                 topology=data.pool_to_topology.get(slice_key, ""),
-                partition_id=data.dynamic_slice_partitions[slice_key],
+                partition_ids=(data.dynamic_slice_partitions[slice_key],),
             )
         return None
 
@@ -3005,10 +3021,10 @@ class KubernetesScheduler(BaseScheduler):
                 slice_name=_slice_name(slice_key),
                 tpu_type=spec.accelerator,
                 shape=spec.topology,
-                partition_id=spec.partition_id,
             )
         )
         manifest["metadata"]["labels"] = _run_labels(self._run_id)
+        manifest["spec"]["partitionIds"] = list(spec.partition_ids)
         return manifest
 
     def _create_slices(self, manifests: dict[str, dict]) -> list[str]:
@@ -3073,7 +3089,7 @@ class KubernetesScheduler(BaseScheduler):
         occupied = []
         to_create = {}
         for slice_key, spec in specs.items():
-            requested = frozenset({spec.partition_id})
+            requested = frozenset(spec.partition_ids)
             partitions = set(requested)
             for node in target_slices.get(slice_key, ()):
                 partitions.update(node_partitions.get(node, ()))

@@ -42,10 +42,12 @@ from chs.schedulers.kubernetes import (
     _is_accelerator_node,
     _node_taken_message,
     _partition_ids,
+    _read_slice_template,
     _record_pool_node,
     _record_subslice_node,
     _requests_accelerator,
     _slice_name,
+    superslice_topology,
 )
 from chs.schedulers.slurm import SlurmScheduler
 from chs.schedulers import kubernetes
@@ -674,7 +676,7 @@ def _single_host_slice(partition_id: str) -> SliceSpec:
     return SliceSpec(
         accelerator="tpu7x",
         topology=DYNAMIC_SINGLE_HOST_TOPOLOGY,
-        partition_id=partition_id,
+        partition_ids=(partition_id,),
     )
 
 
@@ -5761,6 +5763,81 @@ ramble:
             meta["gpu-broken-0"],
             {"nodepool": "a3-ultra-pool", "instance_id": "4242"},
         )
+
+    def test_superslice_topology(self, mock_logger):
+        expected = {
+            1: "4x4x4",
+            2: "4x4x8",
+            3: "4x4x12",
+            4: "4x8x8",
+            5: "4x4x20",
+            6: "4x8x12",
+            7: "4x4x28",
+            8: "8x8x8",
+            16: "8x8x16",
+            32: "8x16x16",
+        }
+        for num_cubes, topology in expected.items():
+            with self.subTest(num_cubes=num_cubes):
+                self.assertEqual(superslice_topology(num_cubes), topology)
+        for invalid in (0, -1):
+            with self.subTest(num_cubes=invalid):
+                with self.assertRaises(ValueError):
+                    superslice_topology(invalid)
+
+    def test_slice_manifest_renders_partition_ids(self, mock_logger):
+        scheduler = KubernetesScheduler()
+        scheduler._run_id = "run-a"
+        template = _read_slice_template()
+        for partition_ids, topology in (
+            (("part-1",), "4x4x4"),
+            (("part-1", "part-2", "part-3", "part-4"), "4x8x8"),
+        ):
+            spec = SliceSpec("tpu7x", topology, partition_ids)
+            manifest = scheduler._slice_manifest(template, "ss-1", spec)
+            self.assertEqual(
+                yaml.safe_load(yaml.safe_dump(manifest)),
+                {
+                    "apiVersion": "accelerator.gke.io/v1beta1",
+                    "kind": "Slice",
+                    "metadata": {
+                        "name": "chs-slice-ss-1",
+                        "labels": {_MANAGED_BY: "chs", _INSTANCE: "run-a"},
+                    },
+                    "spec": {
+                        "type": "tpu7x",
+                        "topology": topology,
+                        "partitionIds": list(partition_ids),
+                    },
+                },
+            )
+
+    @mock.patch(
+        "chs.schedulers.kubernetes.KubernetesScheduler._wait_for_slices_active"
+    )
+    def test_provision_dynamic_slices_skips_partial_multi_partition_overlap(
+        self, mock_wait, mock_logger
+    ):
+        self.kube.add_object(
+            "accelerator.gke.io",
+            "slices",
+            _foreign_slice("existing-b", "part-b", "ACTIVE"),
+        )
+        scheduler = KubernetesScheduler()
+        scheduler._run_id = "run-a"
+        scheduler.workspace_config_dir = self.tmp_dir
+        scheduler._tpu_slice_data = TpuSliceData()
+        spec = SliceSpec("tpu7x", "4x4x8", ("part-a", "part-b"))
+        with mock.patch.object(
+            scheduler, "_dynamic_slice_spec", return_value=spec
+        ):
+            success, failed = scheduler._provision_dynamic_slices(
+                {"ss-1": ["n1", "n2"]}
+            )
+
+        self.assertEqual((success, failed), ([], ["ss-1"]))
+        self.assertEqual(self.kube.calls_to("create_custom_object"), [])
+        mock_wait.assert_not_called()
 
     def _slice_manifests(self, *keys: str) -> dict[str, dict]:
         return {
