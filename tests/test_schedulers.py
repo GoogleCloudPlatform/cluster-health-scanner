@@ -37,6 +37,7 @@ from chs.schedulers.kubernetes import (
     KubernetesScheduler,
     SliceSpec,
     TpuSliceData,
+    _ExistingSlice,
     _gke_version,
     _is_accelerator_node,
     _node_taken_message,
@@ -4890,9 +4891,7 @@ ramble:
             error,
         )
 
-    def test_existing_slice_states_maps_partitions_to_slice_states(
-        self, mock_logger
-    ):
+    def test_existing_slices_tracks_full_slice_info(self, mock_logger):
         scheduler = KubernetesScheduler()
         for name, partition_ids, reason in (
             ("active", ["part-1"], "ACTIVE"),
@@ -4906,13 +4905,24 @@ ramble:
         deleting["metadata"]["deletionTimestamp"] = "2023-10-01T00:00:00Z"
         self.kube.add_object("accelerator.gke.io", "slices", deleting)
 
+        active = _ExistingSlice("active", frozenset({"part-1"}), reusable=True)
+        deleting_info = _ExistingSlice(
+            "deleting", frozenset({"part-2"}), reusable=False
+        )
+        activating = _ExistingSlice(
+            "activating", frozenset({"part-3", "part-4"}), reusable=False
+        )
+        pending = _ExistingSlice(
+            "pending", frozenset({"part-5"}), reusable=False
+        )
         self.assertEqual(
-            scheduler._existing_slice_states(),
+            scheduler._existing_slices(),
             {
-                "part-1": "ACTIVE",
-                "part-3": "ACTIVATING",
-                "part-4": "ACTIVATING",
-                "part-5": None,
+                "part-1": [active],
+                "part-2": [deleting_info],
+                "part-3": [activating],
+                "part-4": [activating],
+                "part-5": [pending],
             },
         )
         self.assertEqual(
@@ -4930,7 +4940,7 @@ ramble:
             ],
         )
 
-    def test_existing_slice_states_skips_other_runs_slices(self, mock_logger):
+    def test_existing_slices_marks_other_runs_slices(self, mock_logger):
         scheduler = KubernetesScheduler()
         scheduler._run_id = "run-a"
         for name, labels, partition_id in (
@@ -4943,11 +4953,27 @@ ramble:
             self.kube.add_object("accelerator.gke.io", "slices", tpu_slice)
 
         self.assertEqual(
-            scheduler._existing_slice_states(),
-            {"part-user": "ACTIVE", "part-own": "ACTIVE"},
+            scheduler._existing_slices(),
+            {
+                "part-user": [
+                    _ExistingSlice(
+                        "user-slice", frozenset({"part-user"}), reusable=True
+                    )
+                ],
+                "part-own": [
+                    _ExistingSlice(
+                        "own", frozenset({"part-own"}), reusable=True
+                    )
+                ],
+                "part-b": [
+                    _ExistingSlice(
+                        "other", frozenset({"part-b"}), reusable=False
+                    )
+                ],
+            },
         )
 
-    def test_existing_slice_states_skips_slices_that_failed_to_form(
+    def test_existing_slices_skips_slices_that_failed_to_form(
         self, mock_logger
     ):
         for name, reason in (
@@ -4963,8 +4989,19 @@ ramble:
             )
 
         self.assertEqual(
-            KubernetesScheduler()._existing_slice_states(),
-            {"part-active": "ACTIVE", "part-pending": None},
+            KubernetesScheduler()._existing_slices(),
+            {
+                "part-active": [
+                    _ExistingSlice(
+                        "active", frozenset({"part-active"}), reusable=True
+                    )
+                ],
+                "part-pending": [
+                    _ExistingSlice(
+                        "pending", frozenset({"part-pending"}), reusable=False
+                    )
+                ],
+            },
         )
 
     @mock.patch(
@@ -5055,12 +5092,12 @@ ramble:
             mock_logger.warning.call_args_list,
             [
                 mock.call(
-                    "Cannot provision a dynamic slice for '%s': its TPU "
-                    "partition is held by an existing slice in state %s.",
+                    "Cannot provision a dynamic slice for '%s': "
+                    "occupied by existing slice(s) %s.",
                     node,
-                    state or "unknown",
+                    f"'user-{node}'",
                 )
-                for node, state in states.items()
+                for node in states
             ],
         )
 
@@ -5094,7 +5131,9 @@ ramble:
         mock_wait.assert_called_once_with(["d2"], 300)
         self.assertEqual(self.kube.calls_to("delete_custom_objects"), [])
 
-    def test_existing_slice_states_without_listable_slices(self, mock_logger):
+    def test_existing_slices_raises_on_list_error_and_empty_without_crd(
+        self, mock_logger
+    ):
         scheduler = KubernetesScheduler()
         self.kube.add_object(
             "accelerator.gke.io",
@@ -5108,13 +5147,238 @@ ramble:
             self.kube.fail_next(
                 "list_custom_objects", k8s_client.KubeError("error")
             )
-            self.assertEqual(scheduler._existing_slice_states(), {})
+            with self.assertRaises(ChsSchedulerException):
+                scheduler._existing_slices()
         with self.subTest("Slice CRD not installed"):
             self.kube.unregister_type("accelerator.gke.io", "slices")
-            self.assertEqual(scheduler._existing_slice_states(), {})
+            self.assertEqual(scheduler._existing_slices(), {})
 
     @mock.patch(
-        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slice_states"
+        "chs.schedulers.kubernetes.KubernetesScheduler._wait_for_slices_active"
+    )
+    def test_provision_dynamic_slices_skips_pool_occupied_by_superslice(
+        self, mock_wait, mock_logger
+    ):
+        superslice = _foreign_slice("user-superslice", "dynpool-cube", "ACTIVE")
+        superslice["spec"]["partitionIds"] = ["dynpool-cube", "other-cube"]
+        self.kube.add_object("accelerator.gke.io", "slices", superslice)
+        scheduler = KubernetesScheduler()
+        scheduler._run_id = "run-a"
+        scheduler.workspace_config_dir = self.tmp_dir
+        scheduler._tpu_slice_data = _dynamic_pool_data({"d1": "sub-d1"})
+
+        success, failed = scheduler._provision_dynamic_slices(
+            {"dynpool": ["d1"]}
+        )
+
+        self.assertEqual((success, failed), ([], ["dynpool"]))
+        self.assertEqual(self.kube.calls_to("create_custom_object"), [])
+        mock_wait.assert_not_called()
+        mock_logger.warning.assert_called_once_with(
+            "Cannot provision a dynamic slice for '%s': "
+            "occupied by existing slice(s) %s.",
+            "dynpool",
+            "'user-superslice'",
+        )
+
+    @mock.patch(
+        "chs.schedulers.kubernetes.KubernetesScheduler._wait_for_slices_active"
+    )
+    def test_provision_dynamic_slices_skips_pool_occupied_by_subslice(
+        self, mock_wait, mock_logger
+    ):
+        for label_topo, part_id in (("2x2x1", "sub-d1"), ("2x4x4", "half-1")):
+            with self.subTest(label_topo):
+                self.kube.objects.clear()
+                self.kube.calls.clear()
+                mock_logger.reset_mock()
+                self.kube.add_object(
+                    "accelerator.gke.io",
+                    "slices",
+                    _foreign_slice("user-subslice", part_id, "ACTIVE"),
+                )
+                scheduler = KubernetesScheduler()
+                scheduler._run_id = "run-a"
+                scheduler.workspace_config_dir = self.tmp_dir
+                scheduler._tpu_slice_data = _dynamic_pool_data({"d1": "sub-d1"})
+                scheduler._resolved_node_resources = [
+                    _tpu_node(
+                        "d1",
+                        "dynpool",
+                        {"4x4x4": "dynpool-cube", label_topo: part_id},
+                    )
+                ]
+
+                success, failed = scheduler._provision_dynamic_slices(
+                    {"dynpool": ["d1"]}
+                )
+
+                self.assertEqual((success, failed), ([], ["dynpool"]))
+                self.assertEqual(self.kube.calls_to("create_custom_object"), [])
+                mock_wait.assert_not_called()
+                mock_logger.warning.assert_called_once_with(
+                    "Cannot provision a dynamic slice for '%s': "
+                    "occupied by existing slice(s) %s.",
+                    "dynpool",
+                    "'user-subslice'",
+                )
+
+    @mock.patch(
+        "chs.schedulers.kubernetes.KubernetesScheduler._wait_for_slices_active"
+    )
+    def test_provision_dynamic_slices_skips_subslice_occupied_by_parent_slice(
+        self, mock_wait, mock_logger
+    ):
+        self.kube.add_object(
+            "accelerator.gke.io",
+            "slices",
+            _foreign_slice("user-cube", "dynpool-cube", "ACTIVE"),
+        )
+        scheduler = self._subslice_scheduler("d1", "d2")
+        scheduler._resolved_node_resources = [
+            _tpu_node(
+                "d1", "dynpool", {"4x4x4": "dynpool-cube", "2x2x1": "sub-d1"}
+            ),
+            _tpu_node(
+                "d2", "dynpool", {"4x4x4": "dynpool-cube", "2x2x1": "sub-d2"}
+            ),
+        ]
+
+        success, failed = scheduler._provision_dynamic_slices(
+            {"d1": ["d1"], "d2": ["d2"]}
+        )
+
+        self.assertEqual((success, failed), ([], ["d1", "d2"]))
+        self.assertEqual(self.kube.calls_to("create_custom_object"), [])
+        mock_wait.assert_not_called()
+        self.assertEqual(
+            scheduler._slice_failure_reasons,
+            {
+                "d1": "Occupied by existing slice(s) 'user-cube'.",
+                "d2": "Occupied by existing slice(s) 'user-cube'.",
+            },
+        )
+        self.assertEqual(
+            mock_logger.warning.call_args_list,
+            [
+                mock.call(
+                    "Cannot provision a dynamic slice for '%s': "
+                    "occupied by existing slice(s) %s.",
+                    "d1",
+                    "'user-cube'",
+                ),
+                mock.call(
+                    "Cannot provision a dynamic slice for '%s': "
+                    "occupied by existing slice(s) %s.",
+                    "d2",
+                    "'user-cube'",
+                ),
+            ],
+        )
+
+    @mock.patch(
+        "chs.schedulers.kubernetes.KubernetesScheduler._wait_for_slices_active"
+    )
+    def test_provision_dynamic_slices_truncates_many_occupying_slices(
+        self, mock_wait, mock_logger
+    ):
+        nodes = {f"d{i}": f"sub-d{i}" for i in range(1, 5)}
+        for i, part_id in enumerate(nodes.values(), start=1):
+            self.kube.add_object(
+                "accelerator.gke.io",
+                "slices",
+                _foreign_slice(f"sub-slice-{i}", part_id, "ACTIVE"),
+            )
+        scheduler = KubernetesScheduler()
+        scheduler._run_id = "run-a"
+        scheduler.workspace_config_dir = self.tmp_dir
+        scheduler._tpu_slice_data = _dynamic_pool_data(nodes)
+        scheduler._resolved_node_resources = [
+            _tpu_node(
+                node, "dynpool", {"4x4x4": "dynpool-cube", "2x2x1": part_id}
+            )
+            for node, part_id in nodes.items()
+        ]
+
+        success, failed = scheduler._provision_dynamic_slices(
+            {"dynpool": list(nodes)}
+        )
+
+        self.assertEqual((success, failed), ([], ["dynpool"]))
+        self.assertEqual(self.kube.calls_to("create_custom_object"), [])
+        mock_wait.assert_not_called()
+        expected_holders = (
+            "'sub-slice-1', 'sub-slice-2', 'sub-slice-3' and 1 other"
+        )
+        self.assertEqual(
+            scheduler._slice_failure_reasons,
+            {"dynpool": f"Occupied by existing slice(s) {expected_holders}."},
+        )
+        mock_logger.warning.assert_called_once_with(
+            "Cannot provision a dynamic slice for '%s': "
+            "occupied by existing slice(s) %s.",
+            "dynpool",
+            expected_holders,
+        )
+
+    @mock.patch(
+        "chs.schedulers.kubernetes.KubernetesScheduler._wait_for_slices_active"
+    )
+    def test_provision_dynamic_slices_skips_deleting_and_other_run_slices(
+        self, mock_wait, mock_logger
+    ):
+        deleting = _foreign_slice("deleting-d1", "sub-d1", "ACTIVE")
+        deleting["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+        other_run = _chs_slice("d2", "ACTIVE", run_id="run-b")
+        other_run["spec"] = {"partitionIds": ["sub-d2"]}
+        own_run = _chs_slice("d3", "ACTIVE", run_id="run-a")
+        own_run["spec"] = {"partitionIds": ["sub-d3"]}
+        for tpu_slice in (deleting, other_run, own_run):
+            self.kube.add_object("accelerator.gke.io", "slices", tpu_slice)
+
+        scheduler = self._subslice_scheduler("d1", "d2", "d3")
+        success, failed = scheduler._provision_dynamic_slices(
+            {"d1": ["d1"], "d2": ["d2"], "d3": ["d3"]}
+        )
+
+        self.assertEqual((success, failed), (["d3"], ["d1", "d2"]))
+        self.assertEqual(self.kube.calls_to("create_custom_object"), [])
+        mock_wait.assert_not_called()
+        self.assertEqual(
+            mock_logger.warning.call_args_list,
+            [
+                mock.call(
+                    "Cannot provision a dynamic slice for '%s': "
+                    "occupied by existing slice(s) %s.",
+                    "d1",
+                    "'deleting-d1'",
+                ),
+                mock.call(
+                    "Cannot provision a dynamic slice for '%s': "
+                    "occupied by existing slice(s) %s.",
+                    "d2",
+                    "'chs-slice-d2'",
+                ),
+            ],
+        )
+
+    def test_provision_dynamic_slices_fails_fast_when_slice_listing_fails(
+        self, mock_logger
+    ):
+        self.kube.fail_next(
+            "list_custom_objects", k8s_client.KubeError("api unavailable")
+        )
+        scheduler = KubernetesScheduler()
+        scheduler._run_id = "run-a"
+        scheduler.workspace_config_dir = self.tmp_dir
+        scheduler._tpu_slice_data = _dynamic_pool_data({"d1": "sub-d1"})
+
+        with self.assertRaises(ChsSchedulerException):
+            scheduler._provision_dynamic_slices({"dynpool": ["d1"]})
+        self.assertEqual(self.kube.calls_to("create_custom_object"), [])
+
+    @mock.patch(
+        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slices"
     )
     @mock.patch(
         "chs.schedulers.kubernetes.KubernetesScheduler._wait_for_slices_active"
@@ -5133,7 +5397,13 @@ ramble:
             dynamic_slice_partitions={"pool1": "part1"},
             pool_to_accelerator={"pool1": "tpu-v4-podslice"},
         )
-        mock_existing_states.return_value = {"part1": "ACTIVE"}
+        mock_existing_states.return_value = {
+            "part1": [
+                _ExistingSlice(
+                    "user-pool1", frozenset({"part1"}), reusable=True
+                )
+            ]
+        }
         success, failed = scheduler._provision_dynamic_slices(target_pools)
         self.assertEqual(success, ["pool1"])
         self.assertEqual(failed, [])
@@ -5142,7 +5412,7 @@ ramble:
         mock_wait.assert_not_called()
 
     @mock.patch(
-        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slice_states"
+        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slices"
     )
     @mock.patch(
         "chs.schedulers.kubernetes.KubernetesScheduler._wait_for_slices_active"
@@ -5181,7 +5451,7 @@ ramble:
         mock_wait.assert_called_once_with(["pool1"], 300)
 
     @mock.patch(
-        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slice_states",
+        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slices",
         return_value={},
     )
     @mock.patch(
@@ -5216,7 +5486,7 @@ ramble:
         )
 
     @mock.patch(
-        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slice_states",
+        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slices",
         return_value={},
     )
     @mock.patch(
@@ -5266,7 +5536,7 @@ ramble:
         return scheduler
 
     @mock.patch(
-        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slice_states",
+        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slices",
         return_value={},
     )
     @mock.patch(
@@ -5302,7 +5572,7 @@ ramble:
         mock_wait.assert_called_once_with(["d1", "d2"], 300)
 
     @mock.patch(
-        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slice_states",
+        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slices",
         return_value={},
     )
     @mock.patch(
@@ -5341,7 +5611,7 @@ ramble:
         )
 
     @mock.patch(
-        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slice_states",
+        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slices",
         return_value={},
     )
     @mock.patch(
@@ -5568,7 +5838,7 @@ ramble:
             scheduler._create_slice(self._slice_manifests("d1")["d1"], "d1")
 
     @mock.patch(
-        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slice_states",
+        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slices",
         return_value={},
     )
     @mock.patch(
@@ -5589,7 +5859,7 @@ ramble:
         mock_logger.warning.assert_not_called()
 
     @mock.patch(
-        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slice_states",
+        "chs.schedulers.kubernetes.KubernetesScheduler._existing_slices",
         return_value={},
     )
     @mock.patch(

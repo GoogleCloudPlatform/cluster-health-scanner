@@ -622,6 +622,15 @@ def _worker_service(run_id: str) -> dict:
 
 
 @dataclass(frozen=True)
+class _ExistingSlice:
+    """An existing Slice CR that currently holds TPU partitions."""
+
+    name: str
+    partition_ids: frozenset[str]
+    reusable: bool
+
+
+@dataclass(frozen=True)
 class SliceSpec:
     """The Slice CR that makes the nodes of a slice key schedulable."""
 
@@ -2897,31 +2906,36 @@ class KubernetesScheduler(BaseScheduler):
             )
         return active, failed
 
-    def _existing_slice_states(self) -> dict[str, str | None]:
-        """Maps partitions held by Slices this run may reuse to their state.
+    def _existing_slices(self) -> dict[str, list[_ExistingSlice]]:
+        """Maps each held TPU partition ID to the existing Slices holding it.
 
-        Slices being deleted and Slices of other CHS runs are left out.
+        Includes deleting Slices and Slices of other CHS runs so callers treat
+        their partitions as occupied. Only failed Slices that released their
+        hardware are excluded.
         """
-        states = {}
-        try:
-            slices = self._list_slices()
-        except ChsSchedulerException as e:
-            logger.debug("Could not retrieve existing slices: %s", e)
-            return states
-        for tpu_slice in filter(_holds_partitions, slices):
+        by_partition: dict[str, list[_ExistingSlice]] = defaultdict(list)
+        for tpu_slice in filter(_holds_partitions, self._list_slices()):
             metadata = tpu_slice.get("metadata", {})
             labels = metadata.get("labels") or {}
-            owned_by_other_run = (
-                labels.get(MANAGED_BY_LABEL) == MANAGED_BY_CHS
-                and labels.get(INSTANCE_LABEL) != self._run_id
+            partition_ids = frozenset(
+                tpu_slice.get("spec", {}).get("partitionIds") or ()
             )
-            if metadata.get("deletionTimestamp") or owned_by_other_run:
-                continue
-            for partition_id in tpu_slice.get("spec", {}).get(
-                "partitionIds", []
-            ):
-                states[partition_id] = _slice_state(tpu_slice)
-        return states
+            reusable = (
+                _slice_state(tpu_slice) == "ACTIVE"
+                and not metadata.get("deletionTimestamp")
+                and not (
+                    labels.get(MANAGED_BY_LABEL) == MANAGED_BY_CHS
+                    and labels.get(INSTANCE_LABEL) != self._run_id
+                )
+            )
+            info = _ExistingSlice(
+                name=metadata.get("name") or "",
+                partition_ids=partition_ids,
+                reusable=reusable,
+            )
+            for partition_id in partition_ids:
+                by_partition[partition_id].append(info)
+        return dict(by_partition)
 
     def _create_slice(self, slice_manifest: dict, slice_key: str) -> None:
         """Creates the Slice of the slice key.
@@ -3034,8 +3048,9 @@ class KubernetesScheduler(BaseScheduler):
     ) -> tuple[list[str], list[str]]:
         """Provisions dynamic TPU slices; returns the active and failed keys.
 
-        Only ACTIVE existing Slices are reused. Slices this run created that
-        do not become ACTIVE are deleted.
+        Only ACTIVE, non-deleting Slices not owned by another CHS run whose
+        partitionIds exactly match the request are reused. Slices this run
+        created that do not become ACTIVE are deleted.
         """
         self._slice_failure_reasons = {}
         if not (self._tpu_slice_data and self.workspace_config_dir):
@@ -3048,31 +3063,56 @@ class KubernetesScheduler(BaseScheduler):
         if not specs:
             return [], []
 
-        existing_states = self._existing_slice_states()
+        existing_by_partition = self._existing_slices()
+        node_partitions = {
+            name: _partition_ids(node)
+            for node in self._resolved_node_resources or ()
+            if (name := _node_name(node))
+        }
         reused = []
         occupied = []
+        to_create = {}
         for slice_key, spec in specs.items():
-            if spec.partition_id not in existing_states:
-                continue
-            state = existing_states[spec.partition_id]
-            if state == "ACTIVE":
+            requested = frozenset({spec.partition_id})
+            partitions = set(requested)
+            for node in target_slices.get(slice_key, ()):
+                partitions.update(node_partitions.get(node, ()))
+            holders = {
+                existing
+                for partition_id in partitions
+                for existing in existing_by_partition.get(partition_id, ())
+            }
+            if not holders:
+                to_create[slice_key] = spec
+            elif (
+                len(holders) == 1
+                and (holder := next(iter(holders))).reusable
+                and holder.partition_ids == requested
+            ):
                 reused.append(slice_key)
             else:
                 occupied.append(slice_key)
-                self._slice_failure_reasons[slice_key] = _warn(
-                    "Cannot provision a dynamic slice for '%s': its TPU "
-                    "partition is held by an existing slice in state %s.",
-                    slice_key,
-                    state or "unknown",
+                holder_names = format_names(
+                    sorted(f"'{h.name}'" for h in holders)
                 )
+                logger.warning(
+                    "Cannot provision a dynamic slice for '%s': "
+                    "occupied by existing slice(s) %s.",
+                    slice_key,
+                    holder_names,
+                )
+                self._slice_failure_reasons[slice_key] = (
+                    f"Occupied by existing slice(s) {holder_names}."
+                )
+
+        if not to_create:
+            return reused, occupied
+
         template = _read_slice_template()
         manifests = {
             slice_key: self._slice_manifest(template, slice_key, spec)
-            for slice_key, spec in specs.items()
-            if spec.partition_id not in existing_states
+            for slice_key, spec in to_create.items()
         }
-        if not manifests:
-            return reused, occupied
 
         slice_yaml_path = os.path.join(
             self.workspace_config_dir, "chs-slices.yaml"
