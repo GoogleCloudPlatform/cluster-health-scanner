@@ -42,7 +42,15 @@ class TpuTopologyValidator(Validator):
         nodes_arg = getattr(scheduler_obj, "nodes_arg", None)
 
         if scheduler_name == "kubernetes" and tests:
-            if all(testkit.requires_multiple_nodepools(t) for t in tests):
+            if getattr(scheduler_obj, "superslice", False) is True:
+                if all(testkit.requires_multiple_slices(t) for t in tests):
+                    return [
+                        f"TPU multi-slice test(s) {_test_names(tests)} "
+                        "require multiple separate slices and cannot run "
+                        "with --superslice."
+                    ]
+                return []
+            if all(testkit.requires_multiple_slices(t) for t in tests):
                 nodepools_arg = getattr(scheduler_obj, "nodepools_arg", None)
                 nodepools = {
                     pool.strip()

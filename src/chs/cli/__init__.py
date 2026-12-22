@@ -770,7 +770,7 @@ def _drop_multi_slice_tests(tests: list[Any] | None) -> list[Any] | None:
     """Removes multi-slice TPU tests from the given list."""
     if not tests:
         return tests
-    return [t for t in tests if not testkit.requires_multiple_nodepools(t)]
+    return [t for t in tests if not testkit.requires_multiple_slices(t)]
 
 
 def _drop_single_slice_multi_host_tests(
@@ -783,7 +783,7 @@ def _drop_single_slice_multi_host_tests(
         t
         for t in tests
         if not testkit.requires_whole_slice(t)
-        or testkit.requires_multiple_nodepools(t)
+        or testkit.requires_multiple_slices(t)
     ]
 
 
@@ -839,7 +839,7 @@ def _drop_unprovisioned_multi_slice_tests(
     names = [
         _get_test_name(t)
         for t in tests or []
-        if testkit.requires_multiple_nodepools(t)
+        if testkit.requires_multiple_slices(t)
     ]
     if not names:
         return tests, active_tests, []
@@ -873,6 +873,7 @@ def _validate_cli_args(
     nodelists: str | None = None,
     nodepools: str | None = None,
     partitions: str | None = None,
+    superslice: bool = False,
 ) -> None:
     """Validates core CLI arguments (suite) before scheduler
     detection.
@@ -885,6 +886,7 @@ def _validate_cli_args(
       nodelists: Slurm node list pattern, or None.
       nodepools: Kubernetes node pools, or None.
       partitions: Slurm partitions, or None.
+      superslice: Whether to combine targeted TPU7x pools into a superslice.
 
     Raises:
       ex.ChsValidationError: If validation fails.
@@ -898,6 +900,7 @@ def _validate_cli_args(
             "nodelists": nodelists,
             "nodepools": nodepools,
             "partitions": partitions,
+            "superslice": superslice,
         }
     )
     if errors:
@@ -1785,6 +1788,16 @@ def list_machine_types(ctx: click.Context, tpu: bool, gpu: bool) -> bool:
     callback=validators.validate_non_empty_string,
 )
 @click.option(
+    "--superslice",
+    is_flag=True,
+    default=False,
+    help=(
+        "Combine multiple dynamic TPU7x 4x4x4 node pools in the same "
+        "SuperPod into a single superslice for cross-cube testing."
+        "\n\n "
+    ),
+)
+@click.option(
     "--auto-approve",
     "-y",
     is_flag=True,
@@ -1825,8 +1838,8 @@ def list_machine_types(ctx: click.Context, tpu: bool, gpu: bool) -> bool:
     type=click.Choice(SCHEDULERS),
     help=(
         "Scheduler to use instead of auto-detection. 'standalone' tests the "
-        "TPU or GPU VM CHS runs on; --nodes, --nodelists, --nodepools and "
-        "--partitions don't apply to it."
+        "TPU or GPU VM CHS runs on; --nodes, --nodelists, --nodepools, "
+        "--partitions and --superslice don't apply to it."
         "\n\n "
     ),
 )
@@ -1860,6 +1873,7 @@ def run(
     nodelists: str | None,
     nodepools: str | None,
     partitions: str | None,
+    superslice: bool = False,
     auto_approve: bool = False,
     run_id: str | None = None,
     storage_path: str | None = None,
@@ -1914,6 +1928,7 @@ def run(
             nodelists=nodelists,
             nodepools=nodepools,
             partitions=partitions,
+            superslice=superslice,
         )
 
         run_storage_config, custom_export_dir = _resolve_and_validate_storage(
@@ -1929,6 +1944,7 @@ def run(
             nodelists=nodelists,
             nodepools=nodepools,
             partitions=partitions,
+            superslice=superslice,
         )
 
         resolved_raw_nodes = scheduler_obj.resolve_raw_nodes()
@@ -2099,6 +2115,31 @@ def run(
                     "--nodepools."
                 )
 
+        if superslice:
+            skipped_tests = [
+                _get_test_name(t)
+                for t in parsed_tests or []
+                if testkit.requires_multiple_slices(t)
+            ]
+            if skipped_tests:
+                logger.warning(
+                    "Multi-slice test(s) %s require multiple separate slices "
+                    "and cannot run under --superslice; skipping them.",
+                    ", ".join(skipped_tests),
+                )
+                parsed_tests = _drop_multi_slice_tests(parsed_tests)
+                active_tier_tests = _drop_multi_slice_tests(active_tier_tests)
+                if is_tiered and not active_tier_tests:
+                    raise ex.ChsValidationError(
+                        f"Initial tier of suite '{suite}' has only "
+                        "multi-slice tests and cannot run with --superslice."
+                    )
+                if not parsed_tests:
+                    raise ex.ChsValidationError(
+                        "All selected tests require multiple slices and "
+                        "cannot run with --superslice."
+                    )
+
         logger.debug("Running preflight checks")
         parsed_tests = scheduler_obj.run_preflight_checks(parsed_tests)
         if active_tier_tests and parsed_tests is not None:
@@ -2139,7 +2180,7 @@ def run(
         single_slice_multi_host_tests = [
             t
             for t in multi_host_tests
-            if not testkit.requires_multiple_nodepools(t)
+            if not testkit.requires_multiple_slices(t)
         ]
         if (
             nodes_under_test
@@ -2169,7 +2210,7 @@ def run(
             [
                 _get_test_name(t)
                 for t in parsed_tests or []
-                if testkit.requires_multiple_nodepools(t)
+                if testkit.requires_multiple_slices(t)
             ]
             if nodes_under_test
             else []

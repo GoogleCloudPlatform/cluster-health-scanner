@@ -519,6 +519,49 @@ class TestValidators(unittest.TestCase):
 
         self.assertEqual(errors, [])
 
+    def test_tpu_topology_validator_superslice_rejects_multi_slice_only(self):
+        v = validators.topology.TpuTopologyValidator()
+        for nodepools_arg in (None, "pool1,pool2"):
+            with self.subTest(nodepools_arg=nodepools_arg):
+                errors = v.validate(
+                    {
+                        "machine_type": "tpu7x-standard-4t",
+                        "scheduler": "kubernetes",
+                        "scheduler_obj": mock.Mock(
+                            nodes_arg=None,
+                            nodelists_arg=None,
+                            nodepools_arg=nodepools_arg,
+                            superslice=True,
+                        ),
+                        "tests": ["tpu-dcn-collectives"],
+                    }
+                )
+                self.assertEqual(
+                    errors,
+                    [
+                        "TPU multi-slice test(s) 'tpu-dcn-collectives' "
+                        "require multiple separate slices and cannot run "
+                        "with --superslice."
+                    ],
+                )
+
+        # Mixed multi-slice + single-slice tests pass validator so CLI can drop
+        # the multi-slice test with a warning.
+        mixed_errors = v.validate(
+            {
+                "machine_type": "tpu7x-standard-4t",
+                "scheduler": "kubernetes",
+                "scheduler_obj": mock.Mock(
+                    nodes_arg=None,
+                    nodelists_arg=None,
+                    nodepools_arg=None,
+                    superslice=True,
+                ),
+                "tests": ["tpu-dcn-collectives", "tpu-info"],
+            }
+        )
+        self.assertEqual(mixed_errors, [])
+
     def test_tpu_topology_validator_leaves_slurm_to_platform_support(self):
         """TPUs are not supported on Slurm; TestsValidator rejects them."""
         v = validators.topology.TpuTopologyValidator()
@@ -534,6 +577,22 @@ class TestValidators(unittest.TestCase):
             }
         )
         self.assertEqual(errors, [])
+
+    def test_conflict_validator_rejects_superslice_with_nodes(self):
+        v = validators.ConflictValidator()
+        errors = v.validate({"superslice": True, "nodes": "n1"})
+        self.assertTrue(
+            any("--superslice" in e and "--nodes" in e for e in errors)
+        )
+
+    def test_conflict_validator_allows_superslice_with_nodepools_or_default(
+        self,
+    ):
+        v = validators.ConflictValidator()
+        self.assertEqual(
+            v.validate({"superslice": True, "nodepools": "p1,p2"}), []
+        )
+        self.assertEqual(v.validate({"superslice": True}), [])
 
 
 if __name__ == "__main__":

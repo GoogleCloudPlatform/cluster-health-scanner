@@ -30,6 +30,9 @@ def generate_run_epilog() -> str:
     machine_types_header = click.style(
         "Supported Machine Types:", fg="cyan", bold=True
     )
+    superslice_header = click.style(
+        "Superslice Examples:", fg="cyan", bold=True
+    )
     note_header = click.style("Note:", fg="yellow", bold=True)
 
     return (
@@ -43,6 +46,10 @@ def generate_run_epilog() -> str:
         " \n"
         f"{machine_types_header}\n"
         f"  {machine_types}\n"
+        " \n"
+        f"{superslice_header}\n"
+        "  chs run --superslice\n"
+        "  chs run --superslice --nodepools np-a,np-b\n"
         " \n"
         f"{note_header}\n"
         "  When selecting targets, ensure that the given nodes, nodepools, or\n"

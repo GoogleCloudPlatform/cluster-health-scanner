@@ -187,24 +187,31 @@ class Metrics:
         if not metric:
             return
         targets = list(hosts_of(result))
-        for m in result.metrics:
-            if m.key != metric or m.value.WhichOneof("kind") != "number_value":
-                continue
-            value = m.value.number_value
-            self._rows[key][frozenset(targets)].append(
-                ValidationRowData(
-                    target=", ".join(targets),
-                    target_nodes=targets,
-                    metric=metric,
-                    value=value,
-                    formatted_value=_fmt(value),
-                    unit=m.unit,
-                    threshold="",
-                    # Same wording as the HTML report; a healthy outcome.
-                    status=_Outcome.NO_THRESHOLD.value,
-                    status_style="dim",
-                )
+        matches = [
+            m
+            for m in result.metrics
+            if m.key == metric
+            and m.value.WhichOneof("kind") == "number_value"
+            and _is_number(m.value.number_value)
+        ]
+        if not matches:
+            return
+        m = min(matches, key=lambda m: m.value.number_value)
+        value = m.value.number_value
+        self._rows[key][frozenset(targets)].append(
+            ValidationRowData(
+                target=", ".join(targets),
+                target_nodes=targets,
+                metric=metric,
+                value=value,
+                formatted_value=_fmt(value),
+                unit=m.unit,
+                threshold="",
+                # Same wording as the HTML report; a healthy outcome.
+                status=_Outcome.NO_THRESHOLD.value,
+                status_style="dim",
             )
+        )
 
     def _result_rows(self, key, test) -> list[ValidationRowData]:
         return self._rows[key].get(frozenset(hosts_of(test.result)), [])

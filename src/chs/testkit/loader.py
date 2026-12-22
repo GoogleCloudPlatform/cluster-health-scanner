@@ -137,3 +137,10 @@ def requires_whole_slice(test: dict[str, Any] | str) -> bool:
 def requires_multiple_nodepools(test: dict[str, Any] | str) -> bool:
     """Returns True if the given test needs two or more --nodepools."""
     return _plugin_flag(test, "requires_multiple_nodepools")
+
+
+def requires_multiple_slices(test: dict[str, Any] | str) -> bool:
+    """Returns True if the given test requires multiple TPU slices."""
+    return _plugin_flag(test, "requires_multiple_slices") or _plugin_flag(
+        test, "requires_multiple_nodepools"
+    )

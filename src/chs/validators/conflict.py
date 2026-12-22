@@ -53,4 +53,10 @@ class ConflictValidator(Validator):
                 "--nodelists, --nodepools, --partitions)."
             )
 
+        if config.get("superslice") and config.get("nodes"):
+            errors.append(
+                "Cannot specify --superslice with --nodes. Use --nodepools "
+                "(or omit targeting flags to use all pools)."
+            )
+
         return errors

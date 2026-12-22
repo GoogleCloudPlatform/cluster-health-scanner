@@ -108,6 +108,7 @@ class SlurmScheduler(BaseScheduler):
         partitions: str | None = None,
         nodepools: str | None = None,
         layout: str | None = None,
+        superslice: bool = False,
     ):
         super().__init__()
 
@@ -116,6 +117,11 @@ class SlurmScheduler(BaseScheduler):
                 "The --nodepools flag is Kubernetes-specific and cannot be "
                 "used with the Slurm scheduler. Please use --nodes, "
                 "--nodelists, or --partitions instead."
+            )
+        if superslice:
+            raise ex.ChsValidationError(
+                "The --superslice flag is Kubernetes-specific and cannot be "
+                "used with the Slurm scheduler."
             )
 
         self.nodes_arg = nodes

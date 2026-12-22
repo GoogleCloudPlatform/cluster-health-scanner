@@ -25,6 +25,7 @@ from chs.testkit.loader import (
     clear_cache,
     load_plugin,
     requires_multiple_nodepools,
+    requires_multiple_slices,
     requires_whole_slice,
 )
 from chs.testkit.spec import (
@@ -53,5 +54,6 @@ __all__ = [
     "clear_cache",
     "load_plugin",
     "requires_multiple_nodepools",
+    "requires_multiple_slices",
     "requires_whole_slice",
 ]

@@ -51,7 +51,11 @@ from chs.schedulers.kubernetes import (
 )
 from chs.schedulers.slurm import SlurmScheduler
 from chs.schedulers import kubernetes
-from chs.schedulers import _get_kube_context, detect_scheduler
+from chs.schedulers import (
+    _get_kube_context,
+    detect_scheduler,
+    get_scheduler,
+)
 from chs.testkit.context import TPU_INVENTORY_KEYS, load_inventory
 from chs.tpu_runtime_versions import TpuRuntimeVersions
 from google.auth.exceptions import GoogleAuthError
@@ -8761,6 +8765,70 @@ class TestTpuSliceSummary(unittest.TestCase):
             ),
         )
 
+    def test_superslice_reports_single_combined_topology_and_pool_count(self):
+        for num_cubes, expected_topo in ((2, "4x4x8"), (4, "4x8x8")):
+            pools = {
+                f"np-{i}": [f"n-{i}-0", f"n-{i}-1"] for i in range(num_cubes)
+            }
+            node_to_pool = {n: p for p, ns in pools.items() for n in ns}
+            scheduler = self._scheduler(
+                TpuSliceData(
+                    pools=pools,
+                    node_to_pool=node_to_pool,
+                    pool_to_topology={
+                        p: SUPPORTED_DYNAMIC_SLICE_TOPOLOGY for p in pools
+                    },
+                    dynamic_slice_partitions={
+                        p: f"part-{i}" for i, p in enumerate(pools)
+                    },
+                ),
+                nodepools=",".join(pools),
+                superslice=True,
+            )
+
+            summary = scheduler.get_tpu_slice_summary(list(node_to_pool))
+
+            self.assertEqual(
+                summary,
+                TpuSliceSummary(
+                    slice_type="dynamic",
+                    topologies={expected_topo: 1},
+                    nodepool_count=num_cubes,
+                ),
+            )
+
+    def test_superslice_summary_uses_superslice_pools_for_nodepool_count(self):
+        pools = {f"np-{i}": [f"n-{i}-0", f"n-{i}-1"] for i in range(4)}
+        node_to_pool = {n: p for p, ns in pools.items() for n in ns}
+        scheduler = self._scheduler(
+            TpuSliceData(
+                pools=pools,
+                node_to_pool=node_to_pool,
+                pool_to_topology={
+                    p: SUPPORTED_DYNAMIC_SLICE_TOPOLOGY for p in pools
+                },
+                dynamic_slice_partitions={
+                    p: f"part-{i}" for i, p in enumerate(pools)
+                },
+            ),
+            nodepools=",".join(pools),
+            superslice=True,
+        )
+        scheduler._superslice_pools = sorted(pools)
+
+        # Even if only a subset of nodes is passed, nodepool_count stays
+        # consistent with the merged superslice topology.
+        summary = scheduler.get_tpu_slice_summary(["n-0-0", "n-1-0"])
+
+        self.assertEqual(
+            summary,
+            TpuSliceSummary(
+                slice_type="dynamic",
+                topologies={"4x8x8": 1},
+                nodepool_count=4,
+            ),
+        )
+
     def test_none_without_tpu_nodes(self):
         self.assertIsNone(self._scheduler(None).get_tpu_slice_summary(["n1"]))
         self.assertIsNone(
@@ -9160,6 +9228,658 @@ class TestSkippedResourceTracking(unittest.TestCase):
         self.assertNotIn("gpu-bad-2", scheduler.node_skip_reasons["gpu-bad-2"])
         self.assertEqual(scheduler.node_to_instance_id["gpu-bad-1"], "9001")
         self.assertEqual(scheduler.node_to_instance_id["gpu-bad-2"], "9002")
+
+
+class TestKubernetesSuperslice(unittest.TestCase):
+    """Tests --superslice precondition validation and provisioning."""
+
+    def setUp(self):
+        super().setUp()
+        self.kube = install_fake_client(self)
+        self.tmp_dir_obj = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp_dir_obj.cleanup)
+        self.tmp_dir = self.tmp_dir_obj.name
+
+    def _add_cube_pool(
+        self,
+        pool: str,
+        partition_id: str,
+        *,
+        count: int = 16,
+        accelerator: str | None = "tpu7x",
+        topology_mode: str | None = "PROVISION_ONLY",
+        partition_state: str | None = "HEALTHY",
+        block: str | None = "block-1",
+        extra_partitions: dict[str, str] | None = None,
+    ) -> list[str]:
+        names = []
+        for i in range(count):
+            name = f"{pool}-n{i}"
+            names.append(name)
+            labels: dict[str, str] = {
+                "cloud.google.com/gke-nodepool": pool,
+            }
+            if accelerator is not None:
+                labels["cloud.google.com/gke-tpu-accelerator"] = accelerator
+            if topology_mode is not None:
+                labels["cloud.google.com/gke-accelerator-topology-mode"] = (
+                    topology_mode
+                )
+            if partition_id:
+                labels["cloud.google.com/gke-tpu-partition-4x4x4-id"] = (
+                    partition_id
+                )
+            if partition_state is not None:
+                labels["cloud.google.com/gke-tpu-partition-4x4x4-state"] = (
+                    partition_state
+                )
+            if block is not None:
+                labels["cloud.google.com/gce-topology-block"] = block
+            for topo, pid in (extra_partitions or {}).items():
+                labels[f"cloud.google.com/gke-tpu-partition-{topo}-id"] = pid
+            allocatable = (
+                {"google.com/tpu": "4"}
+                if accelerator is not None
+                else {"nvidia.com/gpu": "8"}
+            )
+            node = {
+                "metadata": {"name": name, "labels": labels},
+                "spec": {"unschedulable": False},
+                "status": {
+                    "allocatable": allocatable,
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                },
+            }
+            self.kube.add_object("", "nodes", node)
+        return names
+
+    def test_superslice_rejected_on_non_kubernetes_schedulers(self):
+        with self.assertRaisesRegex(ChsValidationError, "--superslice"):
+            get_scheduler("slurm", superslice=True)
+        with self.assertRaisesRegex(ChsValidationError, "--superslice"):
+            SlurmScheduler(superslice=True)
+        with self.assertRaisesRegex(ChsValidationError, "--superslice"):
+            get_scheduler("standalone", superslice=True)
+
+    def test_preconditions_fail_fast(self):
+        cases = [
+            (
+                "single pool",
+                lambda: self._add_cube_pool("pool-a", "part-a"),
+                "pool-a",
+                "at least 2",
+            ),
+            (
+                "static TPU pool",
+                lambda: (
+                    self._add_cube_pool("pool-a", "part-a"),
+                    self._add_cube_pool("pool-b", "part-b", topology_mode=None),
+                ),
+                "pool-a,pool-b",
+                "PROVISION_ONLY",
+            ),
+            (
+                "non-TPU7x v6e pool",
+                lambda: (
+                    self._add_cube_pool("pool-a", "part-a"),
+                    self._add_cube_pool(
+                        "pool-b", "part-b", accelerator="tpu-v6e-slice"
+                    ),
+                ),
+                "pool-a,pool-b",
+                "tpu-v6e-slice",
+            ),
+            (
+                "GPU pool",
+                lambda: (
+                    self._add_cube_pool("pool-a", "part-a"),
+                    self._add_cube_pool(
+                        "pool-b", "", accelerator=None, topology_mode=None
+                    ),
+                ),
+                "pool-a,pool-b",
+                "non-TPU",
+            ),
+            (
+                "non-16-host pool",
+                lambda: (
+                    self._add_cube_pool("pool-a", "part-a"),
+                    self._add_cube_pool("pool-b", "part-b", count=8),
+                ),
+                "pool-a,pool-b",
+                "16 hosts",
+            ),
+            (
+                "unhealthy 4x4x4 partition",
+                lambda: (
+                    self._add_cube_pool("pool-a", "part-a"),
+                    self._add_cube_pool(
+                        "pool-b", "part-b", partition_state="UNHEALTHY"
+                    ),
+                ),
+                "pool-a,pool-b",
+                "UNHEALTHY",
+            ),
+            (
+                "cross-SuperPod pools",
+                lambda: (
+                    self._add_cube_pool("pool-a", "part-a", block="block-1"),
+                    self._add_cube_pool("pool-b", "part-b", block="block-2"),
+                ),
+                "pool-a,pool-b",
+                "same SuperPod",
+            ),
+            (
+                "missing SuperPod label",
+                lambda: (
+                    self._add_cube_pool("pool-a", "part-a", block="block-1"),
+                    self._add_cube_pool("pool-b", "part-b", block=None),
+                ),
+                "pool-a,pool-b",
+                "SuperPod label",
+            ),
+        ]
+        for label, setup, nodepools, pattern in cases:
+            with self.subTest(label):
+                self.kube.objects.clear()
+                setup()
+                scheduler = KubernetesScheduler(
+                    nodepools=nodepools, superslice=True
+                )
+                with self.assertRaisesRegex(ChsValidationError, pattern):
+                    scheduler.get_nodes_under_test()
+
+    def test_preconditions_reject_not_ready_busy_and_other_run(self):
+        with self.subTest("NotReady node"):
+            self.kube.objects.clear()
+            self._add_cube_pool("pool-a", "part-a")
+            self._add_cube_pool("pool-b", "part-b")
+            self.kube.objects[("", "nodes", None, "pool-b-n0")]["status"][
+                "conditions"
+            ] = [{"type": "Ready", "status": "False"}]
+            scheduler = KubernetesScheduler(
+                nodepools="pool-a,pool-b", superslice=True
+            )
+            with self.assertRaisesRegex(ChsValidationError, "pool-b.*NotReady"):
+                scheduler.get_nodes_under_test()
+
+        with self.subTest("busy node"):
+            self.kube.objects.clear()
+            self._add_cube_pool("pool-a", "part-a")
+            self._add_cube_pool("pool-b", "part-b")
+            self.kube.add_object(
+                "",
+                "pods",
+                {
+                    "metadata": {"name": "train-0", "namespace": "default"},
+                    "spec": {
+                        "nodeName": "pool-a-n3",
+                        "containers": [
+                            {
+                                "name": "main",
+                                "resources": {
+                                    "requests": {"google.com/tpu": "4"}
+                                },
+                            }
+                        ],
+                    },
+                    "status": {"phase": "Running"},
+                },
+            )
+            scheduler = KubernetesScheduler(
+                nodepools="pool-a,pool-b", superslice=True
+            )
+            with self.assertRaisesRegex(ChsValidationError, "pool-a.*busy"):
+                scheduler.get_nodes_under_test()
+
+        with self.subTest("other CHS run"):
+            self.kube.objects.clear()
+            self._add_cube_pool("pool-a", "part-a")
+            self._add_cube_pool("pool-b", "part-b")
+            scheduler = KubernetesScheduler(
+                nodepools="pool-a,pool-b", superslice=True
+            )
+            with mock.patch.object(
+                scheduler,
+                "find_runs_targeting_nodes",
+                return_value={"other-run": ["pool-b-n1"]},
+            ):
+                with self.assertRaisesRegex(ChsValidationError, "other-run"):
+                    scheduler.get_nodes_under_test()
+
+    def test_preconditions_never_reuse_existing_slice_cr(self):
+        for label, slice_obj, expected_pool in (
+            (
+                "exact-match ACTIVE superslice",
+                {
+                    "metadata": {"name": "existing-super"},
+                    "spec": {"partitionIds": ["part-a", "part-b"]},
+                    "status": {
+                        "conditions": [{"type": "Ready", "reason": "ACTIVE"}]
+                    },
+                },
+                "pool-a",
+            ),
+            (
+                "sub-slice on one pool",
+                _foreign_slice("sub-b", "sub-2x2x1-b", "ACTIVE"),
+                "pool-b",
+            ),
+        ):
+            with self.subTest(label):
+                self.kube.objects.clear()
+                self._add_cube_pool("pool-a", "part-a")
+                self._add_cube_pool(
+                    "pool-b",
+                    "part-b",
+                    extra_partitions={"2x2x1": "sub-2x2x1-b"},
+                )
+                self.kube.add_object("accelerator.gke.io", "slices", slice_obj)
+                scheduler = KubernetesScheduler(
+                    nodepools="pool-a,pool-b", superslice=True
+                )
+                with self.assertRaisesRegex(
+                    ChsSchedulerException,
+                    f"{expected_pool}.*{slice_obj['metadata']['name']}",
+                ):
+                    scheduler.get_nodes_under_test()
+
+    @mock.patch(
+        "chs.schedulers.kubernetes.KubernetesScheduler._wait_for_slices_active"
+    )
+    def test_superslice_happy_path_2_and_4_cubes(self, mock_wait):
+        for pools, expected_topo in (
+            (["pool-a", "pool-b"], "4x4x8"),
+            (["pool-a", "pool-b", "pool-c", "pool-d"], "4x8x8"),
+        ):
+            with self.subTest(expected_topo):
+                self.kube.objects.clear()
+                self.kube.calls.clear()
+                for pool in pools:
+                    self._add_cube_pool(pool, f"part-{pool}")
+
+                config_dir = os.path.join(self.tmp_dir, "configs")
+                scheduler = KubernetesScheduler(
+                    nodepools=",".join(pools), superslice=True
+                )
+                scheduler.setup_scheduler_resources(
+                    config_dir, run_id="run-super"
+                )
+                nodes = scheduler.get_nodes_under_test()
+                self.assertEqual(len(nodes), 16 * len(pools))
+
+                scheduler.write_ramble_config(
+                    config_dir,
+                    tests=[{"name": "tpu-collectives"}],
+                    machine_type="tpu7x-standard-4t",
+                    run_id="run-super",
+                )
+                inventory = load_inventory(self.tmp_dir, "kubernetes")
+                expected_key = f"superslice-{'-'.join(sorted(pools))}"
+                self.assertEqual(list(inventory["tpu_slices"]), [expected_key])
+                self.assertEqual(
+                    len(inventory["tpu_slices"][expected_key]),
+                    16 * len(pools),
+                )
+                self.assertEqual(
+                    inventory["tpu_slice_topologies"],
+                    {expected_key: expected_topo},
+                )
+                self.assertEqual(inventory["tpu_dynamic_pools"], [expected_key])
+
+                mock_wait.reset_mock()
+                mock_wait.return_value = ([expected_key], [])
+                scheduler.apply_scheduler_resources()
+
+                created_slices = [
+                    obj
+                    for (group, plural, _, _), obj in self.kube.objects.items()
+                    if group == "accelerator.gke.io" and plural == "slices"
+                ]
+                self.assertEqual(len(created_slices), 1)
+                created = created_slices[0]
+                self.assertEqual(created["spec"]["type"], "tpu7x")
+                self.assertEqual(created["spec"]["topology"], expected_topo)
+                self.assertEqual(
+                    created["spec"]["partitionIds"],
+                    [f"part-{p}" for p in sorted(pools)],
+                )
+                mock_wait.assert_called_once_with([expected_key], 300)
+
+    def test_superslice_activation_failure_deletes_slice_and_surfaces_error(
+        self,
+    ):
+        self._add_cube_pool("pool-a", "part-a")
+        self._add_cube_pool("pool-b", "part-b")
+        scheduler = KubernetesScheduler(
+            nodepools="pool-a,pool-b", superslice=True
+        )
+        scheduler.setup_scheduler_resources(self.tmp_dir, run_id="run-fail")
+        scheduler.get_nodes_under_test()
+
+        orig_create = k8s_client.create_custom_object
+
+        def create_and_fail(**kwargs):
+            orig_create(**kwargs)
+            name = kwargs["body"]["metadata"]["name"]
+            self.kube.objects[("accelerator.gke.io", "slices", None, name)][
+                "status"
+            ] = {
+                "conditions": [
+                    {
+                        "type": "Ready",
+                        "reason": "SliceCreationFailed",
+                        "message": "ICI link unhealthy",
+                    }
+                ]
+            }
+
+        with mock.patch(
+            "chs.utils.k8s_client.create_custom_object",
+            side_effect=create_and_fail,
+        ):
+            with self.assertRaisesRegex(
+                ChsSchedulerException,
+                "SliceCreationFailed: ICI link unhealthy",
+            ):
+                scheduler.apply_scheduler_resources()
+
+        self.assertEqual(len(self.kube.calls_to("delete_custom_objects")), 1)
+        remaining_slices = [
+            obj
+            for (group, plural, _, _), obj in self.kube.objects.items()
+            if group == "accelerator.gke.io" and plural == "slices"
+        ]
+        self.assertEqual(remaining_slices, [])
+
+    def test_preconditions_reject_missing_partition_id_and_split_pool(self):
+        with self.subTest("HEALTHY state but missing partition_id"):
+            self.kube.objects.clear()
+            self._add_cube_pool("pool-a", "part-a")
+            self._add_cube_pool("pool-b", "")
+            scheduler = KubernetesScheduler(
+                nodepools="pool-a,pool-b", superslice=True
+            )
+            with self.assertRaisesRegex(
+                ChsValidationError,
+                "pool-b.*gke-tpu-partition-4x4x4-id",
+            ):
+                scheduler.get_nodes_under_test()
+
+        with self.subTest("pool spanning multiple SuperPod blocks"):
+            self.kube.objects.clear()
+            self._add_cube_pool("pool-a", "part-a", block="block-1")
+            self._add_cube_pool("pool-b", "part-b", block="block-1")
+            self.kube.objects[("", "nodes", None, "pool-b-n0")]["metadata"][
+                "labels"
+            ]["cloud.google.com/gce-topology-block"] = "block-2"
+            scheduler = KubernetesScheduler(
+                nodepools="pool-a,pool-b", superslice=True
+            )
+            with self.assertRaisesRegex(
+                ChsValidationError, "span multiple blocks"
+            ):
+                scheduler.get_nodes_under_test()
+
+        with self.subTest("pool with multiple partition IDs"):
+            self.kube.objects.clear()
+            self._add_cube_pool("pool-a", "part-a")
+            self._add_cube_pool("pool-b", "part-b")
+            self.kube.objects[("", "nodes", None, "pool-b-n0")]["metadata"][
+                "labels"
+            ]["cloud.google.com/gke-tpu-partition-4x4x4-id"] = "part-other"
+            scheduler = KubernetesScheduler(
+                nodepools="pool-a,pool-b", superslice=True
+            )
+            with self.assertRaisesRegex(ChsValidationError, "2 partition IDs"):
+                scheduler.get_nodes_under_test()
+
+        with self.subTest("unpooled node"):
+            self.kube.objects.clear()
+            self._add_cube_pool("pool-a", "part-a")
+            self._add_cube_pool("pool-b", "part-b")
+            del self.kube.objects[("", "nodes", None, "pool-b-n0")]["metadata"][
+                "labels"
+            ]["cloud.google.com/gke-nodepool"]
+            scheduler = KubernetesScheduler(superslice=True)
+            with self.assertRaisesRegex(ChsValidationError, "gke-nodepool"):
+                scheduler.get_nodes_under_test()
+
+    def test_superslice_timeout_and_failed_cleanup_surfaces_warning(self):
+        self._add_cube_pool("pool-a", "part-a")
+        self._add_cube_pool("pool-b", "part-b")
+        scheduler = KubernetesScheduler(
+            nodepools="pool-a,pool-b", superslice=True
+        )
+        scheduler.setup_scheduler_resources(self.tmp_dir, run_id="run-timeout")
+        scheduler.get_nodes_under_test()
+
+        expected_key = "superslice-pool-a-pool-b"
+        with (
+            mock.patch.object(
+                scheduler,
+                "_wait_for_slices_active",
+                return_value=([], [expected_key]),
+            ),
+            mock.patch.object(
+                scheduler,
+                "_delete_slices",
+                return_value=False,
+            ),
+        ):
+            with self.assertRaisesRegex(
+                ChsSchedulerException,
+                "timed out after 300s waiting for ACTIVE.*"
+                "manual cleanup may be required",
+            ):
+                scheduler.apply_scheduler_resources()
+
+    def test_superslice_group_nodes_by_slice_fails_fast_on_api_error(self):
+        scheduler = KubernetesScheduler(
+            nodepools="pool-a,pool-b", superslice=True
+        )
+        with mock.patch.object(
+            scheduler,
+            "_get_node_objects",
+            side_effect=k8s_client.KubeError("api down"),
+        ):
+            with self.assertRaisesRegex(
+                ChsSchedulerException, "superslice nodes"
+            ):
+                scheduler._group_nodes_by_slice(["pool-a-n0", "pool-b-n0"])
+
+    def test_preconditions_report_all_pool_errors_and_fail_fast(self):
+        self._add_cube_pool("pool-a", "part-a", block="block-1")
+        self._add_cube_pool("pool-b", "part-b", count=8, block="block-2")
+        self._add_cube_pool(
+            "pool-c",
+            "",
+            topology_mode=None,
+            partition_state=None,
+            block="block-1",
+        )
+        self._add_cube_pool(
+            "pool-d",
+            "",
+            topology_mode=None,
+            partition_state=None,
+            block="block-1",
+        )
+        scheduler = KubernetesScheduler(
+            nodepools="pool-a,pool-b,pool-c,pool-d", superslice=True
+        )
+        with mock.patch.object(scheduler, "_get_busy_nodes") as mock_busy:
+            with self.assertRaises(ChsValidationError) as ctx:
+                scheduler.get_nodes_under_test()
+
+        mock_busy.assert_not_called()
+        msg = str(ctx.exception)
+        self.assertIn("pool(s) pool-c, pool-d have topology mode 'static'", msg)
+        self.assertIn("8 host(s)", msg)
+        self.assertIn("same SuperPod", msg)
+        # Same issue across multiple pools is grouped onto one line, and static
+        # pools do not emit cascading missing-partition errors.
+        self.assertEqual(msg.count("PROVISION_ONLY"), 1)
+        self.assertNotIn("partition state", msg)
+        self.assertNotIn("gke-tpu-partition-4x4x4-id", msg)
+
+    def test_preconditions_report_node_and_slice_conflicts_together(self):
+        self._add_cube_pool("pool-a", "part-a")
+        self._add_cube_pool("pool-b", "part-b")
+        self.kube.objects[("", "nodes", None, "pool-a-n0")]["status"][
+            "conditions"
+        ] = [{"type": "Ready", "status": "False"}]
+        self.kube.add_object(
+            "",
+            "pods",
+            {
+                "metadata": {"name": "train-0", "namespace": "default"},
+                "spec": {
+                    "nodeName": "pool-a-n1",
+                    "containers": [
+                        {
+                            "name": "main",
+                            "resources": {"requests": {"google.com/tpu": "4"}},
+                        }
+                    ],
+                },
+                "status": {"phase": "Running"},
+            },
+        )
+        self.kube.add_object(
+            "accelerator.gke.io",
+            "slices",
+            _foreign_slice("busy-slice", "part-b", "ACTIVE"),
+        )
+        scheduler = KubernetesScheduler(
+            nodepools="pool-a,pool-b", superslice=True
+        )
+        with self.assertRaises(ChsValidationError) as ctx:
+            scheduler.get_nodes_under_test()
+
+        msg = str(ctx.exception)
+        self.assertIn("NotReady", msg)
+        self.assertIn("busy", msg)
+        self.assertIn("busy-slice", msg)
+
+    def test_superslice_timeout_preserves_last_non_terminal_status(self):
+        self._add_cube_pool("pool-a", "part-a")
+        self._add_cube_pool("pool-b", "part-b")
+        scheduler = KubernetesScheduler(
+            nodepools="pool-a,pool-b", superslice=True
+        )
+        scheduler.setup_scheduler_resources(self.tmp_dir, run_id="run-stuck")
+        scheduler.get_nodes_under_test()
+
+        orig_create = k8s_client.create_custom_object
+
+        def create_and_stick(**kwargs):
+            orig_create(**kwargs)
+            name = kwargs["body"]["metadata"]["name"]
+            self.kube.objects[("accelerator.gke.io", "slices", None, name)][
+                "status"
+            ] = {
+                "conditions": [
+                    {
+                        "type": "Ready",
+                        "status": "False",
+                        "reason": "InsufficientCapacity",
+                        "message": "Topology 4x4x8 not routable",
+                    }
+                ]
+            }
+
+        with (
+            mock.patch(
+                "chs.utils.k8s_client.create_custom_object",
+                side_effect=create_and_stick,
+            ),
+            mock.patch("time.sleep"),
+            mock.patch(
+                "time.time",
+                side_effect=[0, 10, 301],
+            ),
+        ):
+            with self.assertRaisesRegex(
+                ChsSchedulerException,
+                "timed out after 300s waiting for ACTIVE; "
+                "last status: InsufficientCapacity: "
+                "Topology 4x4x8 not routable",
+            ):
+                scheduler.apply_scheduler_resources()
+
+        self.assertEqual(len(self.kube.calls_to("delete_custom_objects")), 1)
+
+    def test_superslice_provision_rejects_toctou_existing_slice_cr(self):
+        self._add_cube_pool("pool-a", "part-a")
+        self._add_cube_pool("pool-b", "part-b")
+        scheduler = KubernetesScheduler(
+            nodepools="pool-a,pool-b", superslice=True
+        )
+        scheduler.setup_scheduler_resources(self.tmp_dir, run_id="run-toctou")
+        scheduler.get_nodes_under_test()
+
+        # A Slice CR appears after precondition validation, before apply.
+        self.kube.add_object(
+            "accelerator.gke.io",
+            "slices",
+            {
+                "metadata": {"name": "raced-super"},
+                "spec": {"partitionIds": ["part-a", "part-b"]},
+                "status": {
+                    "conditions": [{"type": "Ready", "reason": "ACTIVE"}]
+                },
+            },
+        )
+        with self.assertRaisesRegex(
+            ChsSchedulerException,
+            "Cannot create superslice 'superslice-pool-a-pool-b': "
+            "occupied by existing slice\\(s\\) 'raced-super'",
+        ):
+            scheduler.apply_scheduler_resources()
+
+        self.assertEqual(len(self.kube.calls_to("create_custom_object")), 0)
+
+    def test_preconditions_non_tpu7x_pool_reports_only_accelerator_error(self):
+        self._add_cube_pool("pool-a", "part-a")
+        self._add_cube_pool(
+            "gpu-pool",
+            "",
+            count=4,
+            accelerator=None,
+            topology_mode=None,
+            partition_state=None,
+            block=None,
+        )
+        scheduler = KubernetesScheduler(
+            nodepools="pool-a,gpu-pool", superslice=True
+        )
+        with self.assertRaises(ChsValidationError) as ctx:
+            scheduler.get_nodes_under_test()
+
+        msg = str(ctx.exception)
+        self.assertIn("pool(s) gpu-pool have accelerator 'non-TPU'", msg)
+        self.assertNotIn("PROVISION_ONLY", msg)
+        self.assertNotIn("partition state", msg)
+        self.assertNotIn("SuperPod", msg)
+        self.assertNotIn("16 hosts", msg)
+
+    def test_superslice_host_metadata_fallback_uses_requested_nodes_only(self):
+        for pool in ("pool-a", "pool-b", "pool-c", "pool-d"):
+            self._add_cube_pool(pool, f"part-{pool}")
+        scheduler = KubernetesScheduler(
+            nodepools="pool-a,pool-b", superslice=True
+        )
+        # Populate cluster-wide slice data without setting _superslice_pools.
+        scheduler._get_tpu_slices()
+        nodes = [
+            f"{pool}-n{i}" for pool in ("pool-a", "pool-b") for i in range(16)
+        ]
+
+        host_meta = scheduler.get_host_metadata(nodes)
+
+        self.assertEqual(host_meta["pool-a-n0"]["tpu_topology"], "4x4x8")
+        self.assertEqual(host_meta["pool-b-n0"]["tpu_topology"], "4x4x8")
 
 
 if __name__ == "__main__":

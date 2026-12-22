@@ -446,6 +446,82 @@ class TestPdfBillOfHealth(unittest.TestCase):
                 == []
             )
 
+    def test_superslice_reports_single_slice_with_per_host_nodepools(self):
+        nodes_raw = [
+            {
+                "metadata": {
+                    "name": f"{pool}-n{i:02d}",
+                    "labels": {
+                        "cloud.google.com/gke-nodepool": pool,
+                        "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                        "cloud.google.com/gke-accelerator-topology-mode": (
+                            "PROVISION_ONLY"
+                        ),
+                        "cloud.google.com/gke-tpu-partition-4x4x4-id": (
+                            f"part-{pool}"
+                        ),
+                        "cloud.google.com/gke-tpu-partition-4x4x4-state": (
+                            "HEALTHY"
+                        ),
+                    },
+                }
+            }
+            for pool in ("np-a", "np-b")
+            for i in range(16)
+        ]
+        all_nodes = [n["metadata"]["name"] for n in nodes_raw]
+        sched = KubernetesScheduler(nodepools="np-a,np-b", superslice=True)
+        with (
+            mock.patch.object(
+                sched, "_get_node_objects", return_value=nodes_raw
+            ),
+            mock.patch.object(
+                sched, "_fetch_raw_node_resources", return_value=nodes_raw
+            ),
+        ):
+            slices = sched.get_tpu_slices_tested(all_nodes)
+            host_meta = sched.get_host_metadata(all_nodes)
+
+        assert slices == [{"topology": "4x4x8", "nodes": sorted(all_nodes)}]
+        assert host_meta["np-a-n00"]["nodepool"] == "np-a"
+        assert host_meta["np-b-n00"]["nodepool"] == "np-b"
+        assert host_meta["np-a-n00"]["tpu_topology"] == "4x4x8"
+        assert host_meta["np-b-n00"]["tpu_topology"] == "4x4x8"
+
+        boh = _new_boh("superslice-run", "tpu7x-standard-4t")
+        coll = _add_result(boh, "tpu-collectives", all_nodes, test_level="psum")
+        for val in (float("nan"), 264.50, 263.96):
+            peak = coll.metrics.add(key="Peak Bandwidth (median)", unit="GB/s")
+            peak.value.number_value = val
+        builder.populate_system_entities(boh, {}, slices, host_meta)
+        entity_pools = {
+            e.metadata.fields["node_name"].string_value: (
+                e.metadata.fields["nodepool"].string_value
+            )
+            for e in boh.system_info.entities
+        }
+        entity_topos = {
+            e.metadata.fields["node_name"].string_value: (
+                e.metadata.fields["tpu_topology"].string_value
+            )
+            for e in boh.system_info.entities
+        }
+        assert entity_pools["np-a-n00"] == "np-a"
+        assert entity_pools["np-b-n00"] == "np-b"
+        assert entity_topos["np-a-n00"] == "4x4x8"
+        assert entity_topos["np-b-n00"] == "4x4x8"
+
+        report = builder.build_report(boh, {}, slices, host_meta)
+        assert [s.title for s in report.sections] == ["CHS Slice (4x4x8)"]
+        assert report.sections[0].topology == "4x4x8"
+        assert report.sections[0].pool_label == "Nodepool"
+        assert len(report.sections[0].hosts) == 32
+        assert {h.pool for h in report.sections[0].hosts} == {"np-a", "np-b"}
+        assert report.sections[0].columns == ["tpu-collectives (psum) (GB/s)"]
+        assert [p.text for p in report.sections[0].hosts[0].cells[0]] == [
+            "263.96"
+        ]
+
     def test_failure_modes_match_html_and_preserve_all_timeout_chart(self):
         s1_nodes = ["s1-n0", "s1-n1"]
         s2_nodes = ["s2-n0", "s2-n1"]

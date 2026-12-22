@@ -384,6 +384,20 @@ class RecordRunTest(_ReportingTestCase):
         )
         self.assertEqual(sent[MetricName.TPU_NODEPOOL_COUNT], 3)
 
+    def test_reports_superslice_metrics(self):
+        scheduler = _scheduler(name="kubernetes")
+        scheduler.get_tpu_slice_summary.return_value = TpuSliceSummary(
+            slice_type="dynamic",
+            topologies={"4x4x8": 1},
+            nodepool_count=2,
+        )
+
+        sent = self._record_run(scheduler)
+
+        self.assertEqual(sent[MetricName.TPU_SLICE_TYPE], "dynamic")
+        self.assertEqual(sent[MetricName.TPU_SLICE_TOPOLOGIES], {"4x4x8": 1})
+        self.assertEqual(sent[MetricName.TPU_NODEPOOL_COUNT], 2)
+
     def test_unknown_tpu_slice_details_are_left_out(self):
         scheduler = _scheduler(name="kubernetes")
         scheduler.get_tpu_slice_summary.return_value = TpuSliceSummary(

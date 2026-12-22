@@ -135,6 +135,27 @@ class LoaderTest(unittest.TestCase):
         self.assertFalse(loader.requires_whole_slice({"name": None}))
         self.assertFalse(loader.requires_whole_slice(""))
 
+    def test_requires_multiple_slices(self):
+        self.assertFalse(loader.requires_multiple_slices("tpu-collectives"))
+        self.assertFalse(
+            loader.requires_multiple_slices({"name": "tpu-collectives"})
+        )
+        self.assertFalse(loader.requires_multiple_slices("tpu-info"))
+        self.assertFalse(loader.requires_multiple_slices({}))
+        self.assertFalse(loader.requires_multiple_slices({"name": None}))
+        self.assertFalse(loader.requires_multiple_slices(""))
+
+        multi_slice_plugin = type(
+            "MultiSlicePlugin",
+            (DemoPlugin,),
+            {"requires_multiple_slices": True},
+        )()
+        with mock.patch.object(
+            loader, "load_plugin", return_value=multi_slice_plugin
+        ):
+            self.assertTrue(loader.requires_multiple_slices("demo"))
+            self.assertTrue(loader.requires_multiple_slices({"name": "demo"}))
+
 
 if __name__ == "__main__":
     unittest.main()

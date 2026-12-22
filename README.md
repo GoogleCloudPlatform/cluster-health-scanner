@@ -28,7 +28,7 @@ Sample interactive health report (`bill_of_health.html`):
 
 ### Limitations
 
-- Multiple TPU slices can be tested in parallel in a single run, with a **max** topology per slice of `4x4x4` on TPU7x and `16x16` on TPU v6e.
+- Multiple TPU slices can be tested in parallel in a single run, with a **max** topology per slice of `4x4x4` on TPU7x (or larger via `--superslice` across dynamic `4x4x4` cube pools in the same SuperPod) and `16x16` on TPU v6e.
 - **Cross-slice testing** is not supported; each TPU slice is tested independently.
 
 ## Installation
@@ -140,6 +140,13 @@ Run a suite (`lite` or `standard`) on your cluster, TPU VM, or GPU VM:
 
   ```bash
   chs run --nodepools=NODE_POOL_NAMES --suite=lite
+  ```
+
+  To combine multiple dynamic TPU7x `4x4x4` node pools in the same SuperPod into a single superslice:
+
+  ```bash
+  chs run --superslice
+  chs run --superslice --nodepools=np-a,np-b
   ```
 
 - **Slurm:**

@@ -45,6 +45,8 @@ def test_generate_run_epilog(
     assert "TPU: dummy_tpu_test1" in epilog
     assert "Supported Machine Types:" in epilog
     assert "a3-highgpu-8g, a2-highgpu-1g" in epilog
+    assert "chs run --superslice" in epilog
+    assert "chs run --superslice --nodepools np-a,np-b" in epilog
 
 
 @mock.patch("chs.utils.suites.get_all_suites_details")

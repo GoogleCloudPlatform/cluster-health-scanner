@@ -23,6 +23,9 @@ class TpuCollectivesPlugin(
     def get_fom_aliases(self) -> dict[str, str]:
         return {"peak_bandwidth": "Peak Bandwidth (median)"}
 
+    def get_report_metric(self) -> str | None:
+        return "Peak Bandwidth (median)"
+
 
 __chs_plugin__ = {
     "test_name": "tpu-collectives",

@@ -30,7 +30,7 @@ import threading
 import yaml
 
 
-from typing import Any, Iterator
+from typing import Any, Collection, Iterable, Iterator
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
@@ -107,6 +107,9 @@ _NODEPOOL_LABEL = "cloud.google.com/gke-nodepool"
 _FROM_WATCH_CACHE = {"resource_version": "0"}
 _TOPOLOGY_MODE_LABEL = "cloud.google.com/gke-accelerator-topology-mode"
 _TPU_ACCELERATOR_LABEL = "cloud.google.com/gke-tpu-accelerator"
+_TPU7X_ACCELERATOR = "tpu7x"
+_SUPERSLICE_CUBE_HOSTS = 16
+_TOPOLOGY_BLOCK_LABEL = "cloud.google.com/gce-topology-block"
 _TPU_TOPOLOGY_LABEL = "cloud.google.com/gke-tpu-topology"
 _TPU_CHIP_IDS_ANNOTATION = "node.gke.io/tpu-chip-ids"
 _PARTITION_LABEL_PREFIX = "cloud.google.com/gke-tpu-partition-"
@@ -452,6 +455,11 @@ def superslice_topology(num_cubes: int) -> str:
     return f"{4 * a}x{4 * b}x{4 * c}"
 
 
+def _superslice_key(pools: Iterable[str]) -> str:
+    """Returns a deterministic slice key for the sorted superslice pools."""
+    return f"superslice-{'-'.join(sorted(pools))}"
+
+
 def _slice_name(slice_key: str) -> str:
     """Returns a unique Slice name within the GKE Slice name length limit.
 
@@ -466,11 +474,15 @@ def _slice_name(slice_key: str) -> str:
     return f"{prefix}{slice_key[-room:].strip('-.')}-{digest}"
 
 
+def _slice_ready_condition(tpu_slice: dict) -> dict:
+    """Returns the Ready condition of a Slice, or {}."""
+    conditions = (tpu_slice.get("status") or {}).get("conditions") or []
+    return next((c for c in conditions if c.get("type") == "Ready"), {})
+
+
 def _slice_state(tpu_slice: dict) -> str | None:
     """Returns the lifecycle state GKE reports in the Slice's Ready reason."""
-    conditions = (tpu_slice.get("status") or {}).get("conditions") or []
-    ready = next((c for c in conditions if c.get("type") == "Ready"), {})
-    return ready.get("reason")
+    return _slice_ready_condition(tpu_slice).get("reason")
 
 
 def _holds_partitions(tpu_slice: dict) -> bool:
@@ -646,6 +658,142 @@ class _ExistingSlice:
     reusable: bool
 
 
+def _validate_superslice_pools(
+    nodes_by_pool: dict[str, list[dict]],
+    *,
+    unpooled: list[str] | None = None,
+) -> list[str]:
+    """Collects pool-level superslice errors, grouped by issue."""
+    errors: list[str] = []
+    if unpooled:
+        errors.append(
+            f"node(s) {format_names(unpooled)} have no {_NODEPOOL_LABEL} label."
+        )
+    if len(nodes_by_pool) < 2:
+        errors.append(
+            f"--superslice requires at least 2 dynamic TPU7x "
+            f"{SUPPORTED_DYNAMIC_SLICE_TOPOLOGY} node pools, found "
+            f"{len(nodes_by_pool)}."
+        )
+
+    block_by_pool: dict[str, str] = {}
+    pools_by_issue: dict[str, list[str]] = defaultdict(list)
+
+    for pool, pool_nodes in sorted(nodes_by_pool.items()):
+        node_labels = [
+            node.get("metadata", {}).get("labels") or {} for node in pool_nodes
+        ]
+
+        def _unexpected_values(label: str, expected: str, default: str) -> str:
+            values = sorted(
+                {
+                    labels.get(label) or default
+                    for labels in node_labels
+                    if labels.get(label) != expected
+                }
+            )
+            return ", ".join(f"'{value}'" for value in values)
+
+        if found := _unexpected_values(
+            _TPU_ACCELERATOR_LABEL, _TPU7X_ACCELERATOR, "non-TPU"
+        ):
+            pools_by_issue[f"have accelerator {found} (requires TPU7x)"].append(
+                pool
+            )
+            continue
+        if found := _unexpected_values(
+            _TOPOLOGY_MODE_LABEL, "PROVISION_ONLY", "static"
+        ):
+            pools_by_issue[
+                f"have topology mode {found} (requires PROVISION_ONLY)"
+            ].append(pool)
+            continue
+        if found := _unexpected_values(
+            _POOL_PARTITION_STATE_LABEL, "HEALTHY", "missing"
+        ):
+            pools_by_issue[
+                f"have {SUPPORTED_DYNAMIC_SLICE_TOPOLOGY} partition state "
+                f"{found} (requires HEALTHY)"
+            ].append(pool)
+
+        partition_ids = {
+            pid
+            for labels in node_labels
+            if (pid := labels.get(_POOL_PARTITION_ID_LABEL))
+        }
+        if any(
+            not labels.get(_POOL_PARTITION_ID_LABEL) for labels in node_labels
+        ):
+            pools_by_issue[
+                f"are missing the {_POOL_PARTITION_ID_LABEL} label"
+            ].append(pool)
+        elif len(partition_ids) > 1:
+            pools_by_issue[
+                f"have {len(partition_ids)} partition IDs "
+                f"(requires 1 {SUPPORTED_DYNAMIC_SLICE_TOPOLOGY} cube)"
+            ].append(pool)
+
+        block_ids = {
+            block
+            for labels in node_labels
+            if (block := labels.get(_TOPOLOGY_BLOCK_LABEL))
+        }
+        if any(not labels.get(_TOPOLOGY_BLOCK_LABEL) for labels in node_labels):
+            pools_by_issue[
+                f"are missing SuperPod label ({_TOPOLOGY_BLOCK_LABEL})"
+            ].append(pool)
+        if len(block_ids) > 1:
+            pools_by_issue["span multiple blocks"].append(pool)
+        elif len(block_ids) == 1:
+            block_by_pool[pool] = next(iter(block_ids))
+
+        if len(pool_nodes) != _SUPERSLICE_CUBE_HOSTS:
+            pools_by_issue[
+                f"have {len(pool_nodes)} host(s) "
+                f"(requires {_SUPERSLICE_CUBE_HOSTS} hosts for "
+                f"{SUPPORTED_DYNAMIC_SLICE_TOPOLOGY})"
+            ].append(pool)
+
+    for issue, pools in pools_by_issue.items():
+        errors.append(f"pool(s) {format_names(pools)} {issue}.")
+
+    if len(set(block_by_pool.values())) > 1:
+        summary = ", ".join(
+            f"{pool}={block}" for pool, block in sorted(block_by_pool.items())
+        )
+        errors.append(
+            "all targeted pools must be in the same SuperPod "
+            f"({_TOPOLOGY_BLOCK_LABEL}), found: {summary}."
+        )
+    return errors
+
+
+def _format_superslice_conflicts(
+    nodes_by_pool: dict[str, list[dict]],
+    existing_by_partition: dict[str, list[_ExistingSlice]],
+) -> str | None:
+    """Formats existing Slice CR conflicts by pool, or None if all are free."""
+    conflicts = []
+    for pool, pool_nodes in sorted(nodes_by_pool.items()):
+        holders = {
+            existing
+            for node in pool_nodes
+            for pid in _partition_ids(node)
+            for existing in existing_by_partition.get(pid, ())
+        }
+        if holders:
+            names = ", ".join(sorted(f"'{h.name}'" for h in holders))
+            conflicts.append(f"pool '{pool}' ({names})")
+    if not conflicts:
+        return None
+    return (
+        "Cannot create superslice because existing Slice CR(s) hold "
+        f"targeted pool partitions: {'; '.join(conflicts)}. "
+        "Delete or wait for those Slice(s) to finish before running "
+        "--superslice."
+    )
+
+
 @dataclass(frozen=True)
 class SliceSpec:
     """The Slice CR that makes the nodes of a slice key schedulable."""
@@ -701,6 +849,7 @@ class KubernetesScheduler(BaseScheduler):
         nodelists: str | None = None,
         partitions: str | None = None,
         nodepools: str | None = None,
+        superslice: bool = False,
     ):
         super().__init__()
 
@@ -713,6 +862,7 @@ class KubernetesScheduler(BaseScheduler):
 
         self.nodes_arg = nodes
         self.nodepools_arg = nodepools
+        self.superslice = superslice
         self._resolved_nodes: list[str] | None = None
         self._resolved_raw_nodes: list[str] | None = None
         self._resolved_node_resources: list[dict] | None = None
@@ -724,6 +874,7 @@ class KubernetesScheduler(BaseScheduler):
         self._all_nodes: list[dict] | None = None
         self._cluster_name: str | None = None
         self._tpu_slice_data: TpuSliceData | None = None
+        self._superslice_pools: list[str] = []
         self._subslice_nodes: set[str] = set()
         self._run_id: str | None = None
         self.workspace_config_dir: str | None = None
@@ -1126,6 +1277,11 @@ class KubernetesScheduler(BaseScheduler):
 
                 slices[slice_id].append(node_name)
         except (ChsSchedulerException, k8s_client.KubeError) as e:
+            if self.superslice:
+                raise ChsSchedulerException(
+                    "Failed to fetch Kubernetes node objects for superslice "
+                    f"nodes: {e}"
+                ) from e
             logger.warning(
                 "Failed to fetch the Kubernetes node objects for nodes %s. "
                 "Error: %s",
@@ -1134,6 +1290,12 @@ class KubernetesScheduler(BaseScheduler):
             )
             slices["failed-nodes"].extend(node_names)
 
+        if self.superslice and slices:
+            return {
+                _superslice_key(slices): [
+                    node for pool in sorted(slices) for node in slices[pool]
+                ]
+            }
         return dict(slices)
 
     def _internal_ips_by_node(self, node_names: list[str]) -> dict[str, str]:
@@ -1685,6 +1847,9 @@ class KubernetesScheduler(BaseScheduler):
             self._resolved_nodes = []
             return []
 
+        if self.superslice:
+            return self._validate_superslice(raw_nodes)
+
         raw_node_set = set(raw_nodes)
         busy_nodes = self._get_busy_nodes(target_nodes=raw_nodes)
         self.record_skipped_nodes(
@@ -1815,6 +1980,77 @@ class KubernetesScheduler(BaseScheduler):
         self._resolved_nodes = valid_nodes
         return self._resolved_nodes
 
+    def _validate_superslice(self, raw_nodes: list[str]) -> list[str]:
+        """Validates all superslice preconditions without dropping any pool."""
+        nodes_by_pool: dict[str, list[dict]] = defaultdict(list)
+        unpooled = []
+        for node in self._get_node_objects(raw_nodes):
+            pool = _nodepool(node)
+            if not pool:
+                unpooled.append(_node_name(node) or "unknown")
+            else:
+                nodes_by_pool[pool].append(node)
+
+        errors = _validate_superslice_pools(nodes_by_pool, unpooled=unpooled)
+        if errors:
+            raise ChsValidationError("\n".join(errors))
+
+        node_to_pool = {
+            _node_name(node): pool
+            for pool, pool_nodes in nodes_by_pool.items()
+            for node in pool_nodes
+        }
+        for nodes, reason in (
+            (
+                sorted(self._get_not_ready_nodes() & set(raw_nodes)),
+                "NotReady or cordoned",
+            ),
+            (sorted(self._get_busy_nodes(target_nodes=raw_nodes)), "busy"),
+        ):
+            if nodes:
+                pools = sorted(
+                    {node_to_pool[n] for n in nodes if n in node_to_pool}
+                )
+                pool_info = (
+                    f" in pool(s) {format_names(pools)}" if pools else ""
+                )
+                errors.append(
+                    f"node(s) {format_names(nodes)}{pool_info} are {reason}."
+                )
+        other_runs = self.find_runs_targeting_nodes(raw_nodes)
+        if other_runs:
+            summary = "; ".join(
+                f"run '{run_id}' ({format_names(nodes)})"
+                for run_id, nodes in sorted(other_runs.items())
+            )
+            errors.append(f"other CHS run(s) target these pools: {summary}.")
+
+        conflict_msg = _format_superslice_conflicts(
+            nodes_by_pool, self._existing_slices()
+        )
+        if conflict_msg:
+            if errors:
+                errors.append(conflict_msg)
+            else:
+                raise ChsSchedulerException(conflict_msg)
+        if errors:
+            raise ChsValidationError("\n".join(errors))
+
+        slice_data = self._get_tpu_slices()
+        missing_partitions = sorted(
+            pool
+            for pool in nodes_by_pool
+            if pool not in slice_data.dynamic_slice_partitions
+        )
+        if missing_partitions:
+            raise ChsValidationError(
+                "--superslice could not resolve dynamic partition IDs for "
+                f"pool(s): {format_names(missing_partitions)}."
+            )
+        self._superslice_pools = sorted(nodes_by_pool)
+        self._resolved_nodes = list(raw_nodes)
+        return self._resolved_nodes
+
     def _nodes_unfit_for_subslice(self, nodes: list[str]) -> set[str]:
         """Returns the dynamic nodes that cannot get their own sub-slice.
 
@@ -1852,6 +2088,13 @@ class KubernetesScheduler(BaseScheduler):
             )
         return set(unhealthy) | set(in_slice)
 
+    def _superslice_topology_for(self, pools: Collection[Any]) -> str:
+        """Returns the merged superslice topology for pools, or '' if unused."""
+        target = self._superslice_pools or pools
+        if not (self.superslice and target):
+            return ""
+        return superslice_topology(len(target))
+
     def get_tpu_slice_summary(self, nodes: list[str]) -> TpuSliceSummary | None:
         slices = self._tpu_slice_data
         if not slices:
@@ -1863,6 +2106,12 @@ class KubernetesScheduler(BaseScheduler):
         }
         if not pools and not subslice_nodes:
             return None
+        if topo := self._superslice_topology_for(pools):
+            return TpuSliceSummary(
+                slice_type="dynamic",
+                topologies={topo: 1},
+                nodepool_count=len(self._superslice_pools or pools),
+            )
         topologies = Counter()
         if subslice_nodes:
             topologies[DYNAMIC_SINGLE_HOST_TOPOLOGY] += len(subslice_nodes)
@@ -1922,6 +2171,13 @@ class KubernetesScheduler(BaseScheduler):
                         "nodes": sorted(pool_nodes),
                     }
                 )
+        if slices and (topo := self._superslice_topology_for(slices)):
+            return [
+                {
+                    "topology": topo,
+                    "nodes": sorted(n for s in slices for n in s["nodes"]),
+                }
+            ]
         return slices
 
     def get_host_metadata(self, nodes: list[str]) -> dict[str, dict[str, str]]:
@@ -1938,6 +2194,16 @@ class KubernetesScheduler(BaseScheduler):
             if self._tpu_slice_data
             else {}
         )
+        node_pools = (
+            {
+                self._tpu_slice_data.node_to_pool[n]
+                for n in nodes
+                if n in self._tpu_slice_data.node_to_pool
+            }
+            if self._tpu_slice_data
+            else set()
+        )
+        superslice_topo = self._superslice_topology_for(node_pools)
         metadata_map: dict[str, dict[str, str]] = {}
         need_gce = []
         for node in nodes:
@@ -1953,7 +2219,7 @@ class KubernetesScheduler(BaseScheduler):
                 node, labels, self._subslice_nodes, pool_topologies
             )
             if topo:
-                entry["tpu_topology"] = topo
+                entry["tpu_topology"] = superslice_topo or topo
             inst_id = annotations.get(
                 "container.googleapis.com/instance_id", ""
             ) or self.node_to_instance_id.get(node, "")
@@ -2257,13 +2523,18 @@ class KubernetesScheduler(BaseScheduler):
             ]
             for pool in single_host_pools:
                 slice_topologies[pool] = DYNAMIC_SINGLE_HOST_TOPOLOGY
-            variables["tpu_slice_topologies"] = slice_topologies
-
             dynamic_pools = [
                 pool
                 for pool in tpu_slices
                 if pool in slice_data.dynamic_slice_partitions
             ]
+            if self.superslice:
+                for slice_key in tpu_slices:
+                    spec = self._dynamic_slice_spec(slice_key)
+                    if spec:
+                        slice_topologies[slice_key] = spec.topology
+                        dynamic_pools.append(slice_key)
+            variables["tpu_slice_topologies"] = slice_topologies
             variables["tpu_dynamic_pools"] = dynamic_pools
             variables["tpu_single_host_pools"] = single_host_pools
             variables["tpu_static_single_host_pools"] = [
@@ -2880,6 +3151,8 @@ class KubernetesScheduler(BaseScheduler):
         start_time = time.time()
         key_of_slice = {_slice_name(key): key for key in slice_keys}
         slice_terminal_statuses = {}
+        terminal_details: dict[str, str] = {}
+        last_status: dict[str, str] = {}
 
         while time.time() - start_time < timeout_sec:
             try:
@@ -2895,9 +3168,20 @@ class KubernetesScheduler(BaseScheduler):
                     if not slice_key:
                         continue
 
-                    state = _slice_state(tpu_slice)
+                    ready = _slice_ready_condition(tpu_slice)
+                    state = ready.get("reason")
+                    message = ready.get("message")
+                    detail = (
+                        f"{state}: {message}"
+                        if state and message
+                        else (state or message)
+                    )
                     if state == "ACTIVE" or state in _UNUSABLE_SLICE_STATES:
                         slice_terminal_statuses[slice_key] = state
+                        if state in _UNUSABLE_SLICE_STATES and detail:
+                            terminal_details[slice_key] = detail
+                    elif detail:
+                        last_status[slice_key] = detail
 
                 if len(slice_terminal_statuses) >= len(slice_keys):
                     break
@@ -2914,12 +3198,23 @@ class KubernetesScheduler(BaseScheduler):
         failed = [key for key in slice_keys if key not in active]
         for key in failed:
             state = slice_terminal_statuses.get(key)
-            self._slice_failure_reasons[key] = (
-                f"Dynamic slice for '{key}' entered state {state}."
-                if state
-                else f"Dynamic slice for '{key}' did not become ACTIVE "
-                f"within {timeout_sec}s."
-            )
+            if state:
+                detail = terminal_details.get(key)
+                self._slice_failure_reasons[key] = (
+                    f"Dynamic slice for '{key}' entered state {detail}."
+                    if detail
+                    else f"Dynamic slice for '{key}' entered state {state}."
+                )
+            elif key in last_status:
+                self._slice_failure_reasons[key] = (
+                    f"Dynamic slice for '{key}' timed out after {timeout_sec}s "
+                    f"waiting for ACTIVE; last status: {last_status[key]}."
+                )
+            else:
+                self._slice_failure_reasons[key] = (
+                    f"Dynamic slice for '{key}' timed out after {timeout_sec}s "
+                    "waiting for ACTIVE."
+                )
         return active, failed
 
     def _existing_slices(self) -> dict[str, list[_ExistingSlice]]:
@@ -3003,6 +3298,21 @@ class KubernetesScheduler(BaseScheduler):
     def _dynamic_slice_spec(self, slice_key: str) -> SliceSpec | None:
         """Returns the Slice that the slice key needs, if it is dynamic."""
         data = self._get_tpu_slices()
+        if self.superslice:
+            if not self._superslice_pools or slice_key != _superslice_key(
+                self._superslice_pools
+            ):
+                return None
+            return SliceSpec(
+                accelerator=data.pool_to_accelerator.get(
+                    self._superslice_pools[0], ""
+                ),
+                topology=self._superslice_topology_for(self._superslice_pools),
+                partition_ids=tuple(
+                    data.dynamic_slice_partitions[p]
+                    for p in self._superslice_pools
+                ),
+            )
         if slice_key in self._subslice_nodes:
             return data.single_host_slices[slice_key]
         if slice_key in data.dynamic_slice_partitions:
@@ -3101,11 +3411,18 @@ class KubernetesScheduler(BaseScheduler):
             if not holders:
                 to_create[slice_key] = spec
             elif (
-                len(holders) == 1
+                not self.superslice
+                and len(holders) == 1
                 and (holder := next(iter(holders))).reusable
                 and holder.partition_ids == requested
             ):
                 reused.append(slice_key)
+            elif self.superslice:
+                names = ", ".join(sorted(f"'{h.name}'" for h in holders))
+                raise ChsSchedulerException(
+                    f"Cannot create superslice '{slice_key}': occupied by "
+                    f"existing slice(s) {names}."
+                )
             else:
                 occupied.append(slice_key)
                 holder_names = format_names(
@@ -3139,7 +3456,21 @@ class KubernetesScheduler(BaseScheduler):
         failed_to_create = self._create_slices(manifests)
         created = [key for key in manifests if key not in failed_to_create]
         active, inactive = self._wait_for_slices_active(created, 300)
-        self._delete_slices([_slice_name(key) for key in inactive])
+        deleted = self._delete_slices([_slice_name(key) for key in inactive])
+        if self.superslice and inactive:
+            key = inactive[0]
+            reason = self._slice_failure_reasons.get(
+                key,
+                f"Superslice '{_slice_name(key)}' timed out after 300s "
+                "waiting for ACTIVE.",
+            )
+            cleanup = (
+                "The failed Slice CR has been deleted."
+                if deleted
+                else "Failed to delete the Slice CR; manual cleanup may be "
+                "required."
+            )
+            raise ChsSchedulerException(f"{reason} {cleanup}")
         return active + reused, occupied + failed_to_create + inactive
 
     def apply_scheduler_resources(self) -> None:

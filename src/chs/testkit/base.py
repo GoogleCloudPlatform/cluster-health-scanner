@@ -43,6 +43,7 @@ class BaseTestPlugin(abc.ABC):
     extra_sbatch_headers: ClassVar[dict[str, Any] | None] = None
     benchmark_config: ClassVar[str | None] = None
     min_nodes_to_run: ClassVar[int] = 0
+    requires_multiple_slices: ClassVar[bool] = False
     category: ClassVar[str] = ""
     description: ClassVar[str] = ""
     long_description: ClassVar[str] = ""
@@ -244,6 +245,7 @@ class MultiSlicePlugin(BaseTestPlugin):
 
     requires_whole_slice: ClassVar[bool] = True
     requires_multiple_nodepools: ClassVar[bool] = True
+    requires_multiple_slices: ClassVar[bool] = True
 
     def build_contexts(self, variables, experiment_name, request):
         # Every pod waits on its peers in the other slices.

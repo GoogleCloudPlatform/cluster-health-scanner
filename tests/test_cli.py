@@ -3464,6 +3464,192 @@ class TestCli(unittest.TestCase):
                 self.assertIn(message, " ".join(result.output.split()))
                 self.assertNotIn("Successfully canceled", result.output)
 
+    def test_run_superslice_forwards_flag_to_scheduler(self):
+        """Test 'chs run --superslice' forwards superslice=True."""
+        self.mock_detect_scheduler.return_value = "kubernetes"
+        self.mock_scheduler.resolve_raw_nodes.return_value = []
+        self.runner.invoke(
+            cli.cli,
+            [
+                "run",
+                "--superslice",
+                "--nodepools",
+                "pool-a,pool-b",
+                "--auto-approve",
+            ],
+            standalone_mode=False,
+        )
+        self.mock_get_scheduler.assert_called_once()
+        self.assertTrue(self.mock_get_scheduler.call_args.kwargs["superslice"])
+
+    def test_run_superslice_rejects_nodes_flag(self):
+        """Test 'chs run --superslice --nodes' fails conflict validation."""
+        result = self.runner.invoke(
+            cli.cli,
+            ["run", "--superslice", "--nodes", "node-1", "--auto-approve"],
+            standalone_mode=False,
+        )
+        self.assertIsInstance(result.exception, exceptions.ChsValidationError)
+        self.assertIn("--superslice", str(result.exception))
+        self.assertIn("--nodes", str(result.exception))
+        self.mock_get_scheduler.assert_not_called()
+
+    @mock.patch("chs.cli._analyze_action")
+    def test_run_superslice_drops_multi_slice_tests_with_warning(
+        self, mock_analyze_action
+    ):
+        """Test --superslice drops multi-slice tests and keeps single/whole."""
+        self.mock_app_data.get_workspaces_dir.return_value = "/mocked/ws"
+        self.mock_app_data.get_latest_run_id.return_value = None
+        self.mock_rm_instance.execute_experiments.return_value = ["job1"]
+        self.mock_scheduler.name = "kubernetes"
+        self.mock_scheduler.nodes_arg = None
+        self.mock_scheduler.nodepools_arg = "pool-a,pool-b"
+        self.mock_scheduler.detect_nodes_hardware.return_value = [
+            "tpu7x-standard-4t"
+        ]
+        supported = ["tpu-info", "tpu-collectives", "tpu-dcn-collectives"]
+
+        with (
+            mock.patch("chs.cli.logger.warning") as mock_warning,
+            mock.patch("chs.cli.detect_scheduler", return_value="kubernetes"),
+            mock.patch(
+                "chs.utils.tests.get_all_supported_machine_types",
+                return_value=["tpu7x-standard-4t"],
+            ),
+            mock.patch(
+                "chs.utils.tests.get_all_supported_tests",
+                return_value=supported,
+            ),
+            mock.patch(
+                "chs.utils.tests.get_tests_map",
+                return_value=_TestsMap(
+                    data={"kubernetes": {"tpu7x-standard-4t": supported}}
+                ),
+            ),
+            mock.patch(
+                "chs.cli.testkit.requires_multiple_slices",
+                side_effect=lambda t: (
+                    cli._get_test_name(t) == "tpu-dcn-collectives"
+                ),
+            ),
+        ):
+            result = self.runner.invoke(
+                cli.cli,
+                [
+                    "run",
+                    "--superslice",
+                    "--nodepools",
+                    "pool-a,pool-b",
+                    "--tests",
+                    ",".join(supported),
+                    "--auto-approve",
+                ],
+                standalone_mode=False,
+            )
+
+        self.assertEqual(result.exit_code, 0)
+        mock_warning.assert_any_call(
+            "Multi-slice test(s) %s require multiple separate slices "
+            "and cannot run under --superslice; skipping them.",
+            "tpu-dcn-collectives",
+        )
+        configured_tests = self.mock_rm_instance.configure_workspace.call_args[
+            0
+        ][1]
+        self.assertEqual(
+            [t["name"] for t in configured_tests],
+            ["tpu-info", "tpu-collectives"],
+        )
+
+    def test_run_superslice_fails_fast_when_no_tests_remain(self):
+        """Test --superslice fails fast when only multi-slice tests remain."""
+        self.mock_app_data.get_workspaces_dir.return_value = "/mocked/ws"
+        self.mock_app_data.get_latest_run_id.return_value = None
+        self.mock_scheduler.name = "kubernetes"
+        self.mock_scheduler.nodes_arg = None
+        self.mock_scheduler.nodepools_arg = "pool-a,pool-b"
+        self.mock_scheduler.detect_nodes_hardware.return_value = [
+            "tpu7x-standard-4t"
+        ]
+        supported = ["tpu-info", "tpu-dcn-collectives"]
+        tiered_suite = {
+            "name": "tiered-multi-slice-first",
+            "tests": [
+                {"name": "tpu-dcn-collectives"},
+                {
+                    "name": "tpu-info",
+                    "trigger_condition": {"UNHEALTHY": ["tpu-dcn-collectives"]},
+                },
+            ],
+        }
+        cases = [
+            (
+                "explicit-multi-slice-only",
+                ["--tests", "tpu-dcn-collectives"],
+                "--superslice",
+            ),
+            (
+                "tiered-initial-tier-multi-slice-only",
+                ["--suite", "tiered-multi-slice-first"],
+                "Initial tier",
+            ),
+        ]
+
+        for label, extra_args, expected_msg in cases:
+            with self.subTest(case=label):
+                with (
+                    mock.patch(
+                        "chs.cli.detect_scheduler", return_value="kubernetes"
+                    ),
+                    mock.patch(
+                        "chs.utils.tests.get_all_supported_machine_types",
+                        return_value=["tpu7x-standard-4t"],
+                    ),
+                    mock.patch(
+                        "chs.utils.tests.get_all_supported_tests",
+                        return_value=supported,
+                    ),
+                    mock.patch("chs.cli.load_suite", return_value=tiered_suite),
+                    mock.patch(
+                        "chs.utils.suites.get_all_suites",
+                        return_value=["tiered-multi-slice-first"],
+                    ),
+                    mock.patch(
+                        "chs.utils.tests.get_tests_map",
+                        return_value=_TestsMap(
+                            data={
+                                "kubernetes": {"tpu7x-standard-4t": supported}
+                            }
+                        ),
+                    ),
+                    mock.patch(
+                        "chs.cli.testkit.requires_multiple_slices",
+                        side_effect=lambda t: (
+                            cli._get_test_name(t) == "tpu-dcn-collectives"
+                        ),
+                    ),
+                ):
+                    result = self.runner.invoke(
+                        cli.cli,
+                        [
+                            "run",
+                            "--superslice",
+                            "--nodepools",
+                            "pool-a,pool-b",
+                            *extra_args,
+                            "--auto-approve",
+                        ],
+                        standalone_mode=False,
+                    )
+
+                self.assertIsInstance(
+                    result.exception, exceptions.ChsValidationError
+                )
+                self.assertIn(expected_msg, str(result.exception))
+                self.mock_rm_instance.configure_workspace.assert_not_called()
+                self.mock_rm_instance.execute_experiments.assert_not_called()
+
     def test_cancel_prompts_state_their_blast_radius(self):
         """Test cancel prompts distinguish one run from the whole cluster."""
         cases = [

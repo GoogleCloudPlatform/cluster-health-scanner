@@ -38,6 +38,7 @@ def get_scheduler(scheduler: str, **kwargs) -> BaseScheduler:
             nodelists=kwargs.get("nodelists"),
             partitions=kwargs.get("partitions"),
             nodepools=kwargs.get("nodepools"),
+            superslice=kwargs.get("superslice", False),
         )
     if scheduler == "kubernetes":
         return KubernetesScheduler(
@@ -45,12 +46,14 @@ def get_scheduler(scheduler: str, **kwargs) -> BaseScheduler:
             nodepools=kwargs.get("nodepools"),
             nodelists=kwargs.get("nodelists"),
             partitions=kwargs.get("partitions"),
+            superslice=kwargs.get("superslice", False),
         )
     if scheduler == "standalone":
         if any(kwargs.values()):
             raise ex.ChsValidationError(
                 "The standalone scheduler tests the local VM; --nodes, "
-                "--nodelists, --nodepools and --partitions don't apply."
+                "--nodelists, --nodepools, --partitions and --superslice "
+                "don't apply."
             )
         if not kwargs and StandaloneScheduler._active is not None:
             return StandaloneScheduler._active
