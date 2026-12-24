@@ -33,7 +33,7 @@ from chs.core.plugin_base import TestPlugin
 from chs.core.plugin_manager import PluginManager
 from chs.testkit import NodeGrouping
 from chs.testkit import TestRequest, available_tests, load_plugin
-from chs.testkit import requires_multiple_nodepools, requires_whole_slice
+from chs.testkit import requires_multiple_slices, requires_whole_slice
 from chs.testkit import context
 from chs.utils import suites as suite_utils
 from chs.utils import topology as topology_utils
@@ -914,8 +914,8 @@ class TpuDcnCollectivesTest(unittest.TestCase):
 
     def test_it_needs_whole_slices_from_two_or_more_nodepools(self):
         self.assertTrue(requires_whole_slice("tpu-dcn-collectives"))
-        self.assertTrue(requires_multiple_nodepools("tpu-dcn-collectives"))
-        self.assertFalse(requires_multiple_nodepools("tpu-collectives"))
+        self.assertTrue(requires_multiple_slices("tpu-dcn-collectives"))
+        self.assertFalse(requires_multiple_slices("tpu-collectives"))
 
     def test_it_is_in_no_suite(self):
         for suite in suite_utils.get_all_suites():

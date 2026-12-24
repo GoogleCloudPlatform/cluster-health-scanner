@@ -246,7 +246,6 @@ class MultiSlicePlugin(BaseTestPlugin):
     """
 
     requires_whole_slice: ClassVar[bool] = True
-    requires_multiple_nodepools: ClassVar[bool] = True
     requires_multiple_slices: ClassVar[bool] = True
 
     def build_contexts(self, variables, experiment_name, request):

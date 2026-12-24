@@ -24,7 +24,6 @@ from chs.testkit.loader import (
     available_tests,
     clear_cache,
     load_plugin,
-    requires_multiple_nodepools,
     requires_multiple_slices,
     requires_whole_slice,
 )
@@ -53,7 +52,6 @@ __all__ = [
     "build_thresholds",
     "clear_cache",
     "load_plugin",
-    "requires_multiple_nodepools",
     "requires_multiple_slices",
     "requires_whole_slice",
 ]
