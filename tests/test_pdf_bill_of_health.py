@@ -1127,7 +1127,7 @@ class TestPdfBillOfHealth(unittest.TestCase):
         ]
         assert labels.shorten_nodes(colliding) == {n: n for n in colliding}
 
-    def test_ramble_manager_gates_pdf_to_tpu_only(self):
+    def test_ramble_manager_gates_pdf_and_html_by_accelerator(self):
         fake_app = mock.MagicMock()
         ramble_dir = self.tmp_path / "share" / "ramble"
         ramble_dir.mkdir(parents=True)
@@ -1139,12 +1139,13 @@ class TestPdfBillOfHealth(unittest.TestCase):
             ),
             mock.patch("chs.ramble_manager.ChsAppData", lambda: fake_app),
         ):
-            for name, mtype, expect_pdf in (
-                ("tpu-ws", "tpu7x-standard-4t", True),
-                ("gpu-ws", "a3-megagpu-8g", False),
+            for name, mtype, expect_pdf, expect_html in (
+                ("tpu-ws", "tpu7x-standard-4t", True, False),
+                ("gpu-ws", "a3-megagpu-8g", False, True),
             ):
                 ws_dir = self.tmp_path / name
                 ws_dir.mkdir()
+                (ws_dir / "bill_of_health.html").write_text("stale html")
                 res_json = ws_dir / "results.latest.json"
                 res_json.write_text(
                     json.dumps({"workspace_name": name, "experiments": []})
@@ -1157,7 +1158,11 @@ class TestPdfBillOfHealth(unittest.TestCase):
                 )
                 mgr.generate_boh(str(res_json))
                 assert (ws_dir / "bill_of_health.json").exists()
-                assert (ws_dir / "bill_of_health.html").exists()
+                assert (ws_dir / "bill_of_health.html").exists() is expect_html
+                if expect_html:
+                    assert (
+                        ws_dir / "bill_of_health.html"
+                    ).read_text() != "stale html"
                 assert (ws_dir / "bill_of_health.pdf").exists() is expect_pdf
 
     def test_scale_100_subblocks_overview_exceptions_and_section_order(self):

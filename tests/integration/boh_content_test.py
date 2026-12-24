@@ -442,10 +442,10 @@ class TestTpuBillOfHealthContent:
         exported_dir = export_root / ws.name
         for artifact in (
             "bill_of_health.json",
-            "bill_of_health.html",
             "bill_of_health.pdf",
         ):
             assert (exported_dir / artifact).is_file()
+        assert not (exported_dir / "bill_of_health.html").exists()
         test_logs = [
             p
             for p in exported_dir.glob("*.log")

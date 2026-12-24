@@ -1212,11 +1212,11 @@ class RambleManager:
             if isinstance(run_entry, dict)
             else ""
         )
+        normalized_machine = resources.normalize_machine_type(resolved_machine)
+        html_enabled = not resources.is_tpu(normalized_machine)
         infra_ids_only = bool(
             isinstance(run_entry, dict) and run_entry.get("infra_ids")
-        ) and not resources.is_gpu(
-            resources.normalize_machine_type(resolved_machine)
-        )
+        ) and not resources.is_gpu(normalized_machine)
         pdf_gen = None
         if pdf_enabled or infra_ids_only:
             try:
@@ -1252,22 +1252,28 @@ class RambleManager:
             f.write(MessageToJson(boh, preserving_proto_field_name=True))
 
         html_path = workspace_dir / "bill_of_health.html"
-        try:
-            if infra_ids_only:
-                html_path.unlink(missing_ok=True)
-            html_gen = HtmlReportGenerator(
-                topology=(
-                    None if infra_ids_only else load_topology(workspace_dir)
+        if html_enabled:
+            try:
+                if infra_ids_only:
+                    html_path.unlink(missing_ok=True)
+                html_gen = HtmlReportGenerator(
+                    topology=(
+                        None if infra_ids_only else load_topology(workspace_dir)
+                    )
                 )
-            )
-            html_gen.save_html(boh, str(html_path))
-            logger.debug("Interactive health report generated successfully.")
-        except Exception as e:
-            logger.warning(
-                "Failed to generate the interactive health "
-                "report summary. Error: %s",
-                e,
-            )
+                html_gen.save_html(boh, str(html_path))
+                logger.debug(
+                    "Interactive health report generated successfully."
+                )
+            except Exception as e:
+                logger.warning(
+                    "Failed to generate the interactive health "
+                    "report summary. Error: %s",
+                    e,
+                )
+        else:
+            # HTML report generation is deprecated for TPU runs.
+            html_path.unlink(missing_ok=True)
 
         if pdf_enabled:
             self._save_pdf_report(boh, workspace_dir, pdf_gen=pdf_gen)

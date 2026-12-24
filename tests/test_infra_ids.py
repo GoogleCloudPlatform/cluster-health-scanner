@@ -16,7 +16,6 @@
 
 import json
 import pathlib
-import re
 import shutil
 import subprocess
 import tempfile
@@ -29,17 +28,6 @@ from chs.core import infra_ids, report_data
 from chs.core.hardware_ids import SUBBLOCK_SCOPE, AcceleratorIds
 from chs.protos import bill_of_health_pb2 as pb
 from chs.ramble_manager import RambleManager
-
-
-def _extract_embedded_html_json(html_text: str) -> dict:
-    match = re.search(
-        r'<script id="boh-overview-raw-data" type="application/json">'
-        r"\s*(.*?)\s*</script>",
-        html_text,
-        re.DOTALL,
-    )
-    assert match is not None, "Could not locate embedded HTML JSON script"
-    return json.loads(match.group(1))
 
 
 class TestInfraIdsHelpers(unittest.TestCase):
@@ -210,7 +198,7 @@ class TestInfraIdsEndToEndGeneration(unittest.TestCase):
             mgr.generate_boh(str(res_json))
         return ws_dir
 
-    def test_tpu_gke_infra_ids_scrubs_json_html_and_pdf(self):
+    def test_tpu_gke_infra_ids_scrubs_json_and_pdf(self):
         nodes = [f"gke-prod-tpu-pool-0-{i}" for i in range(4)]
         ws_name = "20261207-120000_lite-abc123"
         hw_ids = {n: [f"{n}-chip-0", f"{n}-chip-1"] for n in nodes}
@@ -355,16 +343,8 @@ class TestInfraIdsEndToEndGeneration(unittest.TestCase):
         for leaked in [*nodes, "tpu-pool-1", "9000000000", "9000000003"]:
             self.assertNotIn(leaked, boh_text)
 
-        # 2. Verify HTML BoH.
-        html_text = (ws_dir / "bill_of_health.html").read_text()
-        html_data = _extract_embedded_html_json(html_text)
-        self.assertEqual(html_data["metadata"]["command_statement"], "")
-        self.assertEqual(
-            {ni["node_name"] for ni in html_data["node_insights"]},
-            {ids.host_id(n) for n in nodes},
-        )
-        for leaked in [*nodes, "tpu-pool-1", "9000000000"]:
-            self.assertNotIn(leaked, html_text)
+        # 2. Verify HTML BoH is not generated for TPU runs.
+        self.assertFalse((ws_dir / "bill_of_health.html").exists())
 
         # 3. Verify PDF BoH.
         pdf_path = ws_dir / "bill_of_health.pdf"
@@ -694,7 +674,6 @@ class TestInfraIdsEndToEndGeneration(unittest.TestCase):
             "run_id": "lite-err200",
             "workspace_name": ws_name,
             "scheduler": "kubernetes",
-            "machine_type": "tpu7x-standard-4t",
             "infra_ids": True,
         }
         with mock.patch(
@@ -708,7 +687,7 @@ class TestInfraIdsEndToEndGeneration(unittest.TestCase):
                 hardware_ids={"gke-n0": ["chip-0"]},
             )
         self.assertTrue((ws_dir / "bill_of_health.json").exists())
-        self.assertTrue((ws_dir / "bill_of_health.pdf").exists())
+        self.assertFalse((ws_dir / "bill_of_health.pdf").exists())
         self.assertFalse((ws_dir / "bill_of_health.html").exists())
 
     def test_redact_boh_drops_empty_skipped_pool_and_redacts_skipped_hosts(

@@ -27,6 +27,7 @@ from google.protobuf import json_format
 
 from chs.core import report_data
 from chs.core.plugin_manager import PluginManager
+from chs.html_generator import HtmlReportGenerator
 from chs.pdf_generator import layout as pdf_layout
 from chs.protos import bill_of_health_pb2 as pb
 
@@ -300,14 +301,18 @@ def load_and_verify_reports(
     """Loads JSON/HTML/(PDF), checks strict proto parse and report parity."""
     ws = Path(ws_path)
     boh = parse_boh_proto(ws / "bill_of_health.json")
-    html_data = extract_html_report_data(ws / "bill_of_health.html")
+    html_path = ws / "bill_of_health.html"
     pdf_path = ws / "bill_of_health.pdf"
     if expect_pdf:
+        # TPU runs write no HTML file; build the same data from the BoH.
+        assert not html_path.exists(), f"Unexpected HTML at {html_path}"
+        html_data = HtmlReportGenerator().generate_report_data(boh)
         assert pdf_path.is_file(), f"Missing expected PDF at {pdf_path}"
         pages = _read_pdf_pages(pdf_path)
         pdf_text = "\n".join(text for page in pages for _, _, text in page)
         pdf_host_statuses = _parse_pdf_host_statuses(pages)
     else:
+        html_data = extract_html_report_data(html_path)
         assert not pdf_path.exists(), f"Unexpected PDF generated at {pdf_path}"
         pdf_text = None
         pdf_host_statuses = None

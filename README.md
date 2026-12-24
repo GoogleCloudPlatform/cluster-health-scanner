@@ -20,7 +20,7 @@ A run goes through three stages:
 
 1. **Preflight.** Validates the target environment and selects only idle nodes with the same accelerator.
 2. **Execution.** Runs the selected diagnostic tests across the target nodes.
-3. **Evaluation and reporting.** Compares collected metrics with the [baseline thresholds](src/chs/platforms/README.md) for the accelerator and generates a human-readable **interactive health report** (`bill_of_health.html`) and a machine-readable **Bill of Health** (`bill_of_health.json`).
+3. **Evaluation and reporting.** Compares collected metrics with the [baseline thresholds](src/chs/platforms/README.md) for the accelerator and generates a human-readable **health report** (`bill_of_health.html` for GPUs, `bill_of_health.pdf` for TPUs) and a machine-readable **Bill of Health** (`bill_of_health.json`).
 
 Sample interactive health report (`bill_of_health.html`):
 
@@ -174,7 +174,7 @@ Replace the following:
 
 ### 3. View results
 
-Print the locations of a run's interactive health report (`bill_of_health.html`) and Bill of Health (`bill_of_health.json`):
+Print the locations of a run's health report (`bill_of_health.html` for GPUs, `bill_of_health.pdf` for TPUs) and Bill of Health (`bill_of_health.json`):
 
 ```bash
 chs results
