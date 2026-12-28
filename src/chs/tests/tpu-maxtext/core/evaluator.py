@@ -65,8 +65,8 @@ _DVFS_P_STATE_RE = re.compile(r'--xla_tpu_dvfs_p_state(?:=|\s+)(-?\d+)')
 _SAFE_MODEL_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
 
 DEFAULT_THRESHOLDS: Mapping[str, float | int] = types.MappingProxyType({
-    'slow_tpu_zscore_threshold': 10.0,
-    'slow_tpu_min_percent': 50.0,
+    'slow_tpu_zscore_threshold': 20.0,
+    'slow_tpu_min_percent': 20.0,
     'slow_tpu_min_slow_models': tracker_lib.DEFAULT_SLOW_TPU_MIN_SLOW_MODELS,
     'warmup_steps_to_drop': 3,
     'min_steps_required': 10,
