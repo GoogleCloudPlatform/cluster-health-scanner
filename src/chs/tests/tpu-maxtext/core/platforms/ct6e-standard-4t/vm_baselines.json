@@ -1,0 +1,23 @@
+{
+  "note": "These baselines are for diagnosing slow TPUs only and should not be used as reference numbers for model performance or optimization.",
+  "platform": "ct6e-standard-4t",
+  "dvfs_p_state": null,
+  "baselines": {
+    "qwen3-vl-4b": {
+      "mean_step_time_secs": 1.2100,
+      "stdev_step_time_secs": 0.0012
+    },
+    "gemma4-e2b": {
+      "mean_step_time_secs": 0.3782,
+      "stdev_step_time_secs": 0.0010
+    },
+    "gemma3-4b": {
+      "mean_step_time_secs": 0.9386,
+      "stdev_step_time_secs": 0.0011
+    },
+    "qwen3-4b-thinking-2507": {
+      "mean_step_time_secs": 1.9162,
+      "stdev_step_time_secs": 0.0023
+    }
+  }
+}
